@@ -17,7 +17,7 @@ export LC_ALL=C
 # git-recap — Commit recap data generator (AI writing lives in the agent skill)
 # ==============================================================================
 
-VERSION="2.4.0"
+VERSION="2.5.0"
 CONFIG_FILE="$HOME/.git-recaprc"
 
 # Defaults
