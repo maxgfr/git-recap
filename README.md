@@ -21,7 +21,7 @@ The skill bundles its own copy of the CLI, so no other install is needed. Then a
 - "What did I ship in 2025? First person."
 - "Standup for yesterday" / "Weekly report" / "Release changelog for last month" / "Client activity report for January"
 
-The skill knows four ready-made styles: standup, weekly report, release changelog and client/activity report. It also uses commit bodies and changed files to write better summaries than commit subjects alone allow.
+The skill knows four ready-made styles: standup, weekly report, release changelog, and activity report with invoice detail. The last one gives two blocks: a short summary to paste into an activity report (CRA), and the exhaustive list of commits with their pull request links for the invoice. That list is grouped by theme by default, or by date, by type or flat on request. It also uses commit bodies and changed files to write better summaries than commit subjects alone allow.
 
 Language (`en`, `fr`, …) and voice (`I`, `we`, `neutral` such as "Implementation of…", or `nominal` such as "Mise en place de…") come from your request.
 
