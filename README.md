@@ -61,7 +61,8 @@ Arguments:
 
 Options:
   -u, --user <user>       GitHub username (auto-detected via gh); for GitLab,
-                          the commit author name or email
+                          the commit author name or email. Repeat it for the
+                          user's other identities (names or emails)
   -p, --period <period>   Period (default: current-month). Values:
                            current-month, last-month, current-week, last-week,
                            current-year, last-year, all, <N>, YYYY-MM, YYYY
@@ -138,6 +139,8 @@ git-recap -p last-month SocialGouv/egapro \
 The recap starts with global stats over every repository (plus lines added and deleted when local repositories provide them) and a table with each repository's provider, commits and share. In team mode, a contributors table follows, with each author merged across repositories by name. Then each repository gets its own section, in argument order, with its bullets and commits (only its one-line stats with `-m summary`) and commit links to its own host.
 
 Each repository is resolved and fetched on its own, with its own provider, branch and, without `-u`, its own detected user (shown in each section when they differ). `-u`, `-p`, `--since`/`--until`, `-m`, `--team`, `--all-branches`, `--exclude-author` and `--all-commits` apply to every repository. `-b` is for a single repository: with several, each one uses its default branch. A repository given twice is read once. A repository that fails (not found, authentication) stops the whole run with an error naming it: a partial recap is never printed. A repository without commits in the period keeps its row and section.
+
+A pull request reached through two of the repositories, such as a GitLab mirror and its GitHub project, is counted once: in the first repository given. Its commits in the later ones are skipped with a warning on stderr. The match is on the pull request link, so commits without one are always kept.
 
 In JSON, the document has `repos_count`, `period`, `since`, `until`, `user` (when it is the same for every repository), global `stats` (and `contributors` in team mode), and `repos[]`: each element is exactly what `git-recap -f json <that repo>` prints.
 
@@ -253,6 +256,8 @@ Run `git-recap --init` to create `~/.git-recaprc`:
 GIT_RECAP_USER="maxgfr"
 GIT_RECAP_FORMAT="text"
 ```
+
+`GIT_RECAP_USER` also takes a comma-separated list, such as `"maxgfr, Max Golfier, max@work.example"`. The first entry is the user, and commits by any of the others are theirs too, just as with a repeated `-u`.
 
 ## License
 

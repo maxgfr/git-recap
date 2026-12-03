@@ -27,6 +27,7 @@ DEFAULT_FORMAT="text"
 
 # State
 ARG_USER=""
+ARG_USER_ALIASES=""  # Extra -u values after the first, newline-separated
 ARG_PERIOD=""
 ARG_MODE=""
 ARG_FORMAT=""
@@ -46,6 +47,7 @@ ARG_PR_REPO=""     # GitHub repository whose pull requests "(#N)" references are
 
 # Resolved values
 USER_NAME=""
+USER_ALIASES=""   # Other identities of the user (names or emails), newline-separated
 REPO_FULL=""
 REPO_NAME=""
 REPO_MODE=""  # local or remote
@@ -454,7 +456,8 @@ Usage:
 # Options
 
   -u, --user <user>       GitHub username (auto-detected via gh); for GitLab,
-                          the commit author name or email
+                          the commit author name or email. Repeat it for the
+                          user's other identities (names or emails)
   -p, --period <period>   Period (default: current-month). Values:
                           current-month, last-month, current-week, last-week,
                           current-year, last-year, all, <N>, YYYY-MM, YYYY
@@ -554,7 +557,11 @@ _value() {
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            -u|--user)    ARG_USER="$(_value "$@")"; shift 2 ;;
+            -u|--user)
+                # Repeatable: the first is the user, the others their other identities
+                if [[ -z "$ARG_USER" ]]; then ARG_USER="$(_value "$@")"
+                else ARG_USER_ALIASES+="$(_value "$@")"$'\n'; fi
+                shift 2 ;;
             -p|--period)  ARG_PERIOD="$(_value "$@")"; shift 2 ;;
             -m|--mode)    ARG_MODE="$(_value "$@")"; shift 2 ;;
             -f|--format)  ARG_FORMAT="$(_value "$@")"; shift 2 ;;
@@ -648,6 +655,7 @@ config_load() {
             _line_num=$((_line_num + 1))
             [[ -z "$_line" || "$_line" =~ ^[[:space:]]*# ]] && continue
             if [[ "$_line" =~ ^GIT_RECAP_USER=\"([^\"]*)\"$ ]]; then
+                # "login, other name, email": the user, then their other identities
                 GIT_RECAP_USER="${BASH_REMATCH[1]}"
             elif [[ "$_line" =~ ^GIT_RECAP_FORMAT=\"([^\"]*)\"$ ]]; then
                 GIT_RECAP_FORMAT="${BASH_REMATCH[1]}"
@@ -1118,10 +1126,47 @@ _urlencode() {
 
 # _commits_query <branch> <mode> [ref parameter] → query string for the commits
 # endpoint (the branch goes in sha= for GitHub, ref_name= for GitLab)
+# _split_identity_list <comma-separated list> → one trimmed identity per line
+_split_identity_list() {
+    local item
+    while IFS= read -r item; do
+        item="${item#"${item%%[![:space:]]*}"}" item="${item%"${item##*[![:space:]]}"}"
+        [[ -z "$item" ]] || printf '%s\n' "$item"
+    done <<< "${1//,/$'\n'}"
+}
+
+# _set_user <value> <aliases> : USER_NAME and USER_ALIASES from a -u value (or
+# the first of a comma-separated config list) and extra identities
+_set_user() {
+    local list
+    list=$(_split_identity_list "$1")
+    USER_NAME="${list%%$'\n'*}"
+    USER_ALIASES=""
+    [[ "$list" == *$'\n'* ]] && USER_ALIASES="${list#*$'\n'}"$'\n'
+    USER_ALIASES+="$2"
+    # One per line, without the user or repeats
+    USER_ALIASES=$(printf '%s\n' "$USER_ALIASES" | awk -v u="$USER_NAME" 'NF && $0 != u && !seen[$0]++')
+}
+
+# _user_identities → the user, then their other identities, one per line
+_user_identities() {
+    printf '%s\n' "$USER_NAME"
+    [[ -z "$USER_ALIASES" ]] || printf '%s\n' "$USER_ALIASES"
+}
+
+# _user_label → the user, with how many other identities are searched
+_user_label() {
+    local n=0
+    [[ -z "$USER_ALIASES" ]] || n=$(printf '%s\n' "$USER_ALIASES" | wc -l | tr -d ' ')
+    if [[ $n -gt 0 ]]; then printf '%s (+%s other identit%s)' "$USER_NAME" "$n" "$([[ $n -eq 1 ]] && echo y || echo ies)"
+    else printf '%s' "$USER_NAME"; fi
+}
+
+# _commits_query <ref> <mode> [ref param] [author] : commits API query string
 _commits_query() {
     local query
     query="${3:-sha}=$(_urlencode "$1")"
-    [[ "$2" == "team" ]] || query+="&author=$(_urlencode "$USER_NAME")"
+    [[ "$2" == "team" ]] || query+="&author=$(_urlencode "${4:-$USER_NAME}")"
     query+="&per_page=100"
     [[ -n "$SINCE" ]] && query+="&since=${SINCE}Z"
     [[ -n "$UNTIL" ]] && query+="&until=${UNTIL}Z"
@@ -1146,7 +1191,11 @@ _fetch_local() {
     if [[ "$mode" != "team" ]]; then
         row_format='%h%x1f%s%x1f%as'
         # --fixed-strings: a name such as "dependabot[bot]" is not a regex
-        git_args+=(--author="$USER_NAME" --fixed-strings)
+        local who
+        while IFS= read -r who; do
+            [[ -n "$who" ]] && git_args+=(--author="$who")
+        done <<< "$(_user_identities)"
+        git_args+=(--fixed-strings)
     fi
     git_args+=(--no-merges)
     [[ -n "$SINCE" ]] && git_args+=(--since="$SINCE")
@@ -1303,6 +1352,20 @@ _gitlab_get() {
 
 # _fetch_remote <mode> <fields> : commits of the remote repo through the API of
 # its provider (both list commits newest first, 100 per page)
+# _remote_ref_commits <get> <base> <ref> <mode> <ref param> <filter> : the
+# commits of one ref, for each identity of the user (every author in team mode)
+_remote_ref_commits() {
+    local get="$1" base="$2" ref="$3" mode="$4" ref_param="$5" filter="$6" who
+    if [[ "$mode" == "team" ]]; then
+        "$get" "${base}/commits?$(_commits_query "$ref" "$mode" "$ref_param")" "$filter" || exit 1
+        return 0
+    fi
+    while IFS= read -r who; do
+        [[ -z "$who" ]] && continue
+        "$get" "${base}/commits?$(_commits_query "$ref" "$mode" "$ref_param" "$who")" "$filter" || exit 1
+    done <<< "$(_user_identities)"
+}
+
 _fetch_remote() {
     local mode="$1" fields="$2" get=_github_get filter base="repos/${REPO_FULL}" ref_param=sha raw ids=""
     _wants_identities "$mode" && ids="ids"
@@ -1318,15 +1381,19 @@ _fetch_remote() {
         raw=$(
             while IFS= read -r branch; do
                 [[ -z "$branch" ]] && continue
-                "$get" "${base}/commits?$(_commits_query "$branch" "$mode" "$ref_param")" "$filter" || exit 1
+                _remote_ref_commits "$get" "$base" "$branch" "$mode" "$ref_param" "$filter" || exit 1
             done <<< "$branches"
         ) || exit 1
         [[ -z "$ids" ]] || raw=$(printf '%s\n' "$raw" | _split_identities)
         # A commit reachable from several branches is listed once; newest day first
         raw=$(printf '%s\n' "$raw" | awk '!seen[$0]++' | sort -s -t$'\t' -k3,3r)
     elif [[ -n "$BRANCH" ]]; then
-        raw=$("$get" "${base}/commits?$(_commits_query "$BRANCH" "$mode" "$ref_param")" "$filter") || exit 1
+        raw=$(_remote_ref_commits "$get" "$base" "$BRANCH" "$mode" "$ref_param" "$filter") || exit 1
         [[ -z "$ids" ]] || raw=$(printf '%s\n' "$raw" | _split_identities)
+        if [[ "$mode" != "team" && -n "$USER_ALIASES" ]]; then
+            # Commits found under several identities are listed once; newest day first
+            raw=$(printf '%s\n' "$raw" | awk -F'\t' 'NF && !seen[$1]++' | sort -s -t$'\t' -k3,3r)
+        fi
     else
         raw=""  # An empty GitLab project has no default branch
     fi
@@ -2476,6 +2543,31 @@ _repo_key() {
     fi
 }
 
+# _drop_counted_prs <rows> : in a multi-repo recap, drops the commits whose
+# pull request link is already counted in an earlier repository (the same work
+# reached through a mirror, under other hashes), then records this
+# repository's links. Without a link, a commit is always kept.
+_drop_counted_prs() {
+    local seen="${MULTI_SEEN}.prs" row msg ref url kept="" dropped=0 new=""
+    [[ -f "$seen" ]] || : > "$seen"
+    while IFS= read -r row; do
+        [[ -n "$row" ]] || continue
+        msg=$(cut -f2 <<< "$row")
+        IFS=$'\t' read -r ref url <<< "$(_pr_ref "$msg")"
+        if [[ -n "$url" ]] && URL="$url" awk '$0 == ENVIRON["URL"] { found = 1 } END { exit !found }' "$seen"; then
+            dropped=$((dropped + 1))
+            continue
+        fi
+        [[ -z "$url" ]] || new+="$url"$'\n'
+        kept+="$row"$'\n'
+    done <<< "$1"
+    printf '%s' "$new" >> "$seen"
+    if [[ $dropped -gt 0 ]]; then
+        warn "Skipping $dropped commit(s) of $REPO_FULL whose pull request is already in the recap (a mirror)"
+    fi
+    printf '%s' "${kept%$'\n'}"
+}
+
 # recap_repo : resolves, fetches and renders ARG_REPO into REPO_COMMITS and
 # REPO_OUTPUT. In a multi-repo recap, a repository already seen sets
 # REPO_DUPLICATE instead, before anything is fetched.
@@ -2485,16 +2577,16 @@ recap_repo() {
         # In team mode the user only serves to complete a bare repo name:
         # resolve_repo looks it up on GitHub if it turns out to be needed
         if [[ -n "$ARG_USER" ]]; then
-            USER_NAME="$ARG_USER"
+            _set_user "$ARG_USER" ""
         elif [[ -n "${GIT_RECAP_USER:-}" ]]; then
-            USER_NAME="$GIT_RECAP_USER"
+            _set_user "$GIT_RECAP_USER" ""
         fi
         info "Team mode: all contributors"
     else
         if [[ -n "$ARG_USER" ]]; then
-            USER_NAME="$ARG_USER"
+            _set_user "$ARG_USER" "$ARG_USER_ALIASES"
         elif [[ -n "${GIT_RECAP_USER:-}" ]]; then
-            USER_NAME="$GIT_RECAP_USER"
+            _set_user "$GIT_RECAP_USER" "$ARG_USER_ALIASES"
         elif _is_github_or_local "$ARG_REPO"; then
             USER_NAME=$(detect_local_repo_user || true)
             [[ -z "$USER_NAME" ]] && USER_NAME=$(detect_github_user)
@@ -2502,7 +2594,7 @@ recap_repo() {
         fi
         # A GitLab user is detected below, once the GitLab host is known (an
         # unsupported host is rejected by resolve_repo first)
-        [[ -z "$USER_NAME" ]] || info "User: $USER_NAME"
+        [[ -z "$USER_NAME" ]] || info "User: $(_user_label)"
     fi
 
     # Resolve repo
@@ -2528,7 +2620,7 @@ recap_repo() {
     if [[ "$ARG_TEAM" == false && -z "$USER_NAME" ]]; then
         USER_NAME=$(detect_gitlab_user)
         [[ -n "$USER_NAME" ]] || die "Could not detect the GitLab user. Use -u (commit author name or email) or run --init"
-        info "User: $USER_NAME"
+        info "User: $(_user_label)"
     fi
 
     # Detect branch
@@ -2549,6 +2641,8 @@ recap_repo() {
     else
         commits=$(fetch_commits) || exit 1
     fi
+
+    [[ -z "$MULTI_SEEN" || -z "$commits" ]] || commits=$(_drop_counted_prs "$commits")
 
     if [[ -z "$commits" ]]; then
         output=$(format_empty_recap) || exit 1

@@ -1018,6 +1018,14 @@ assert_contains "branch is percent-encoded in the query" "$(cat "$reg_dir/gh.log
 assert_contains "author is percent-encoded in the query" "$(cat "$reg_dir/gh.log")" "author=Jane%20Doe&"
 assert_contains "the rest of the query survives" "$(cat "$reg_dir/gh.log")" "since=2025-03-01T00:00:00Z"
 
+# Several identities: one commits request per identity, each commit listed once
+rm -f "$reg_dir/gh.log"
+out=$(GH_MOCK_LOG="$reg_dir/gh.log" _mock_run -f json -m commits -p 2025-03 -u recaptester -u "Recap Tester" mock/repo 2>"$reg_dir/ids.err")
+assert_eq "remote: one commits request per identity" "2" "$(grep -c '/commits' "$reg_dir/gh.log")"
+assert_contains "remote: second identity is queried" "$(cat "$reg_dir/gh.log")" "author=Recap%20Tester&"
+assert_eq "remote: a commit found under two identities is listed once" "1" "$(printf '%s\n' "$out" | jq '.commits | length')"
+assert_contains "remote: the other identities are reported" "$(cat "$reg_dir/ids.err")" "User: recaptester (+1 other identity)"
+
 # gh is only called when its answer is needed
 rm -f "$reg_dir/gh.log"
 GH_MOCK_LOG="$reg_dir/gh.log" _mock_run --team -p all "$reg_repo" >/dev/null 2>&1
@@ -1416,6 +1424,38 @@ err=$(HOME="$reg_home" "$GIT_RECAP" -f json -p all -u "Recap Tester" "$reg_dir/i
 assert_contains "invalid git config git-recap.prRepo is reported" "$err" "Ignoring git config git-recap.prRepo"
 assert_exit "--pr-repo must be owner/repo" 1 "$GIT_RECAP" -p all --pr-repo "bad" "$reg_dir/issuerepo"
 assert_exit "--pr-repo takes a single repository" 1 "$GIT_RECAP" -p all --pr-repo up/stream "$reg_dir/issuerepo" "$reg_dir/prrepo"
+
+# Several identities of the user: repeated -u, or a comma list in the config
+_reg_init "$reg_dir/idrepo"
+_reg_commit "$reg_dir/idrepo" 2025-01-10 "Recap Tester" "feat: as login"
+_reg_commit "$reg_dir/idrepo" 2025-01-11 "Recap Work" "feat: as work identity"
+_reg_commit "$reg_dir/idrepo" 2025-01-12 "Someone Else" "feat: not mine"
+_id_count() {
+    "$GIT_RECAP" -f json -m commits -p all "$@" "$reg_dir/idrepo" 2>/dev/null | jq '.commits | length'
+}
+assert_eq "one -u finds one identity" "1" "$(HOME="$reg_home" _id_count -u "Recap Tester")"
+assert_eq "repeated -u finds every identity" "2" "$(HOME="$reg_home" _id_count -u "Recap Tester" -u "Recap Work")"
+mkdir -p "$reg_dir/idhome"
+printf '%s\n' 'GIT_RECAP_USER="Recap Tester, Recap Work"' > "$reg_dir/idhome/.git-recaprc"
+assert_eq "config GIT_RECAP_USER takes a comma list" "2" "$(HOME="$reg_dir/idhome" _id_count)"
+assert_eq "JSON user is the first identity" "Recap Tester" \
+    "$(HOME="$reg_dir/idhome" "$GIT_RECAP" -f json -p all "$reg_dir/idrepo" 2>/dev/null | jq -r '.user')"
+
+# Multi-repo: a pull request already counted through a mirror is not counted again
+_reg_init "$reg_dir/mirror-a"
+_reg_commit "$reg_dir/mirror-a" 2025-01-10 "Recap Tester" "feat: shared work (#5)"
+_reg_commit "$reg_dir/mirror-a" 2025-01-11 "Recap Tester" "feat: only on a (#6)"
+git -C "$reg_dir/mirror-a" remote add origin https://github.com/o/p.git
+_reg_init "$reg_dir/mirror-b"
+_reg_commit "$reg_dir/mirror-b" 2025-01-10 "Recap Tester" "feat: shared work (#5)"
+_reg_commit "$reg_dir/mirror-b" 2025-01-12 "Recap Tester" "feat: no pull request"
+git -C "$reg_dir/mirror-b" remote add origin git@gitlab.example.org:g/p.git
+git -C "$reg_dir/mirror-b" remote add github https://github.com/o/p.git
+out=$(HOME="$reg_home" "$GIT_RECAP" -f json -p all -u "Recap Tester" "$reg_dir/mirror-a" "$reg_dir/mirror-b" 2>"$reg_dir/mirror.err")
+assert_eq "multi-repo: mirrored pull request counted once" "3" "$(printf '%s\n' "$out" | jq '.stats.total_commits')"
+assert_eq "multi-repo: the mirror keeps its own commits" "feat: no pull request" \
+    "$(printf '%s\n' "$out" | jq -r '.repos[1].commits | map(.message) | join(",")')"
+assert_contains "multi-repo: skipped mirror commits are reported" "$(cat "$reg_dir/mirror.err")" "Skipping 1 commit(s)"
 
 _reg_init "$reg_dir/norefs"
 _reg_commit "$reg_dir/norefs" 2025-01-10 "Recap Tester" "feat: plain"

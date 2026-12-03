@@ -9,7 +9,18 @@ The `git-recap` CLI collects commits and stats deterministically and never calls
 
 ## 1. Find the CLI
 
-Use `git-recap` if it is on the `PATH`. Otherwise use the copy bundled with this skill: `bash <skill-dir>/scripts/git-recap.sh`. Requirements: `git` and `jq`, plus an authenticated `gh` for remote GitHub repositories, and `curl` for GitLab projects (private ones need `GITLAB_TOKEN` with the `read_api` scope, or a `glab` login for that host).
+Use the newer of the `git-recap` on the `PATH` and the copy bundled with this skill. An older install, such as a Homebrew formula that trails the releases, lacks links and options this skill relies on. Pick it once per session:
+
+```bash
+bundled="<skill-dir>/scripts/git-recap.sh"
+cli="bash $bundled"
+if command -v git-recap >/dev/null; then
+  a=$(git-recap -v | awk '{print $2}'); b=$(bash "$bundled" -v | awk '{print $2}')
+  [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | tail -1)" = "$a" ] && cli=git-recap
+fi
+```
+
+Then run `$cli` wherever this skill says `git-recap`. Requirements: `git` and `jq`, plus an authenticated `gh` for remote GitHub repositories, and `curl` for GitLab projects (private ones need `GITLAB_TOKEN` with the `read_api` scope, or a `glab` login for that host).
 
 ## 2. Map the request to flags
 
@@ -20,6 +31,7 @@ Use `git-recap` if it is on the `PATH`. Otherwise use the copy bundled with this
 | Period (default `current-month`) | `-p current-month\|last-month\|current-week\|last-week\|current-year\|last-year\|all\|<N months>\|YYYY-MM\|YYYY` |
 | Custom range (sprint, billing period, "since Monday"...) | `--since YYYY-MM-DD [--until YYYY-MM-DD]` (inclusive; not combined with `-p`) |
 | Specific author | `-u <user>` (auto-detected otherwise; a commit author name or email for GitLab) |
+| The user's other identities (work email, another name) | repeat `-u`: `-u login -u "Full Name" -u work@example.org`. `GIT_RECAP_USER="login, Full Name, work@example.org"` in `~/.git-recaprc` does the same for every run |
 | Whole team, grouped by author | `--team` |
 | Leave someone out of a team recap | `--exclude-author <glob>` (repeatable, case-insensitive) |
 | Branch / all branches | `-b <branch>` / `--all-branches` |
@@ -38,7 +50,8 @@ Writing options come from the request, not from the CLI:
 Run the CLI read-only and never modify the repository (no pull, no checkout). stdout is the data; stderr carries diagnostics such as the detected user, branch and period. Read stderr:
 
 - `!! main is N commit(s) behind origin/main`: the local branch is stale, and work merged through pull requests since the last pull is missing. Run again with `-b origin/main` (single repository) or `--all-branches` (several repositories).
-- `!! No commits found for <user>`: before reporting an empty period, check that the user does not commit under other names or emails (`git -C <dir> log --since=<since> --format='%an <%ae>' | sort | uniq -c`). If they do, run again with `-u` set to the matching identity.
+- Identities: for a local repository, check whether the user also commits under other names or emails (`git -C <dir> log --since=<since> --format='%an <%ae>' | sort | uniq -c`). Do this before every billing or reporting recap, and always before reporting an empty period. If they do, run again with one `-u` per identity. Suggest `GIT_RECAP_USER` in `~/.git-recaprc` so the next runs find them too.
+- `!! Skipping N commit(s) of <repo> whose pull request is already in the recap (a mirror)`: two of the repositories hold the same work under other hashes, such as a GitLab mirror and its GitHub project. Each pull request is counted once, in the first repository given. Say so in the notes; do not add the skipped commits back.
 
 ```bash
 git-recap -f json -m all -p <period> [-u <user>] [--team] [-b <branch>|--all-branches] <repo> [<repo>...]
