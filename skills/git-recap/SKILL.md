@@ -29,8 +29,8 @@ For relative dates ("yesterday", "since Monday"), compute the absolute dates you
 
 Writing options come from the request, not from the CLI:
 
-- **Language**: the user's language, or the one they ask for (default English).
-- **Voice**: `neutral` by default. Use `nominal` by default for French team recaps, `I` when they want first person, `we` when they want team voice.
+- **Language**: the language the user writes to you in, by default, even when the commits, the code and this skill are in English: a user who writes in French gets the whole recap in French, headings and bullets included. Use another language only when they ask for it.
+- **Voice**: `neutral` by default, and `nominal` by default in French. Use `I` when they want first person and `we` when they want team voice.
 - **Output format**: `markdown` by default in chat, or `text` / `json` when asked.
 
 ## 3. Collect the data
@@ -49,7 +49,7 @@ With several repositories, pass them all in one run. The JSON then has `repos_co
 - In single-user mode, the JSON has `repo`, `period`, `since`, `until`, `user`, `stats`, `bullets[]` (raw messages) and `commits[]`.
 - In team mode, it has `global_stats` plus `contributors[]`, each with `user`, `stats`, `bullets[]` and `commits[]`.
 - Each commit has `hash`, `message` (subject), `date` and `body`. For local repositories it also has `files[]` (`path`, `additions`, `deletions`), `additions` and `deletions`. Stats then include `lines_added`, `lines_deleted` and `files_changed`.
-- Links: each repository document has `url` (its web page) when its host is known, and each commit has `url` (its commit page). A commit whose subject references a pull or merge request has `pr`: `ref` (`#42` or `!7`), `number` and `url`. `pr` is the **last** reference of the subject, which is the pull request a squash merge appends; earlier references (`fix: … (#40) (#42)`) are tickets or the original pull request of a backport. `pr.url` is `null` when the provider has no page for that kind of reference, such as `#N` in a GitLab project that is not a mirror of a GitHub one. Then show the bare `ref` and never build a URL yourself.
+- Links: each repository document has `url` (its web page) when its host is known, and each commit has `url` (its commit page). `issues` lists the subject's other references (`ref`, `number`, `url`): the ticket after the conventional prefix (`fix(x): #4994 — …`) and earlier `(#N)` such as the original pull request of a backport. A commit whose subject references a pull or merge request has `pr`: `ref` (`#42` or `!7`), `number` and `url`. `pr` is the **last** reference of the subject, which is the pull request a squash merge appends; earlier references (`fix: … (#40) (#42)`) are tickets or the original pull request of a backport. `pr.url` is `null` when the provider has no page for that kind of reference, such as `#N` in a GitLab project that is not a mirror of a GitHub one. Then show the bare `ref` and never build a URL yourself. A GitLab mirror of a GitHub project whose clone has no GitHub remote gets its links with `--pr-repo owner/repo` (single repository) or `git config git-recap.prRepo owner/repo` in the clone. Suggest this to the user rather than setting it yourself.
 - With `--all-branches`, commits can come from branches that are not merged yet. When the recap is used for billing or reporting, check each commit against the default branch of **every** remote, not only `origin`. A repository mirrored between two forges (GitLab `origin` and a `github` remote, for example) gets its pull requests merged on one side and synced to the other under new hashes, so a commit merged on GitHub is never an ancestor of the GitLab branch. Count a commit as merged when one of these succeeds:
   - `git -C <dir> merge-base --is-ancestor <hash> <remote>/<default>`, for each remote in `git -C <dir> remote`;
   - `<default>` is that remote's `HEAD` (`git -C <dir> rev-parse --abbrev-ref <remote>/HEAD`), else `main`, `master` or `dev` when they exist.
@@ -80,20 +80,21 @@ Use the bodies and changed files to understand **why** and **where** a change ha
 
 ## 5. Recap styles
 
-Default to the standard recap (summary plus one bullet per commit, rendered as in step 6). When the request matches one of these styles, use it instead. The step 4 voice and language rules still apply, and you still never invent work.
+By default, a recap is the **recap and detailed work list** below. Use another style when the request names it: the CLI layout of step 6 ("full report", "markdown/JSON file", "with stats"), or the standup, weekly report and release changelog. The step 4 voice and language rules still apply, and you still never invent work.
 
 - **Standup** ("standup", "daily", "what did I do yesterday"): default period is the previous working day (Friday on a Monday), via `--since/--until`. Output: **Yesterday**, 3–6 short bullets, grouping related commits is allowed here. Then **Today** and **Blockers**, which are left for the user to fill in unless they told you. Keep it under ~120 words.
 - **Weekly report** ("weekly", "this week"): `-p current-week` or `-p last-week`. Output: a 2–3 sentence overview, then bullets grouped under **Shipped**, **Fixed**, **In progress** (wip/draft/partial commits) and **Maintenance** (chore, ci, deps, docs), plus one line of key stats (commits, active days, lines changed when available).
 - **Release changelog** ("changelog", "release notes"): conventional-commit sections **Features**, **Fixes**, **Performance**, **Refactoring**, **Documentation**, **Other**. Use one bullet per user-visible change (merging duplicates is allowed here), with the commit hash in parentheses. Put **Breaking changes** first when a body contains `BREAKING CHANGE`.
-- **Activity report and invoice detail** ("CRA", "compte rendu d'activité", "activity report", "client report", "invoice", "billing", "timesheet", "facture", "détail pour la facture"). These are two documents with two readers, so produce two separate blocks that can each be copied on their own. Write both by default; write only the one the user names when they ask for just the activity report (CRA) or just the invoice detail.
-  1. **Short summary (activity report / CRA)**: for a non-developer reader, usually pasted into a form field that cuts long text. Plain text, no headings and no tables: one opening line, then 4–6 lines with one theme each, then one line of totals (commits, active days, date range). Stay under ~600 characters. Describe themes and outcomes, not files, commits or pull request numbers, and leave out internal chores (ci, deps, refactors, agent tooling). With several repositories, write one summary across all of them.
-  2. **Exhaustive list (invoice detail)**: every commit, internal chores included, since this is what gets billed. Write one line per commit: `- [#42](<pr.url>) : <rewritten description> (DD/MM)`. Use the commit link (`[a1b2c3d](<url>)`) when there is no `pr`, and say so ("direct commit, no pull request"). Never merge two commits into one line, and check that the line count matches the commit count.
+- **Recap and detailed work list** (the default, and what "CRA", "activity report", "invoice", "billing", "timesheet", "facture" ask for). The user usually pastes the first block into an activity report and the second into an invoice. Do not name the blocks after those documents: title them in the user's language, for example "Recap" and "Detailed work list" ("Récapitulatif" and "Liste détaillée du travail" in French). Make each block easy to copy on its own. Write both by default, and only one when the user asks for just the summary or just the list.
+  1. **Recap**: for a non-developer reader, often pasted into a form field that cuts long text. Plain text, no headings and no tables: one opening line, then 4–6 lines with one theme each, then one line of totals (commits, active days, date range). Stay under ~600 characters. Describe themes and outcomes, not files, commits or numbers, and leave out internal chores (ci, deps, refactors, agent tooling). With several repositories, write one recap across all of them.
+  2. **Detailed work list**: every commit, internal chores included. Write one line per commit: `- [#42](<pr.url>) : <rewritten description> (DD/MM)`. When the commit has `issues`, add them before the date: `(ticket [#4994](<url>))`, or `(tickets …)` for several. For the earlier `(#N)` of a backport, write `(from [#7599](<url>))` instead. Use the commit link (`[a1b2c3d](<url>)`) when there is no `pr`, and say it is a direct commit with no pull request. Bare numbers stay unlinked when their `url` is `null`. Never merge two commits into one line, and check that the line count matches the commit count.
   3. **Notes** after the list, kept short:
-     - which number was kept when a subject carries several (the last one, the merged pull request);
+     - which number was kept as the pull request when a subject carries several (the last one);
      - which commits are not on a default branch yet (step 3);
-     - which commits appear in the list but not in the summary.
+     - which commits appear in the list but not in the recap;
+     - which numbers have no link, and how `--pr-repo` would add them.
 
-  **Layout of the exhaustive list**: the default is **by theme**. Make one section per repository with its commit count in the heading. Inside it, use sub-headings for themes drawn from the work itself (for example "Simulators", "Accessibility (RGAA)", "SEO", "Search", "Maintenance and tooling"), each with its count, ordered by size. Inside a theme, list the oldest commit first. Every commit sits in exactly one theme. Use the user's own words when they ask for another layout:
+  **Layout of the detailed list**: the default is **by theme**. Make one section per repository with its commit count in the heading. Inside it, use sub-headings for themes drawn from the work itself (for example "Simulators", "Accessibility (RGAA)", "SEO", "Search", "Maintenance and tooling"), each with its count, ordered by size. Inside a theme, list the oldest commit first. Every commit sits in exactly one theme. Use the user's own words when they ask for another layout:
   - **by date**: sub-headings per day, or per week for long periods, oldest first;
   - **by type**: Features, Fixes, Maintenance (ci, chore, deps, docs, refactor, test);
   - **flat**: one list per repository, oldest first, no sub-headings.
@@ -102,7 +103,7 @@ Default to the standard recap (summary plus one bullet per commit, rendered as i
 
 ## 6. Render the output
 
-Reuse the CLI's own layout so stats tables and commit links stay identical:
+This section applies to the CLI-layout recap (a full report, a file, JSON). Reuse the CLI's own layout so stats tables and commit links stay identical:
 
 - **markdown / text**: run the same command with `-f markdown` or `-f text`. In that output:
   - Keep the `Commits` table as the CLI prints it: it already links every commit and, when subjects reference pull or merge requests, has a `PR` column with their links.

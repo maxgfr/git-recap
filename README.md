@@ -21,7 +21,7 @@ The skill bundles its own copy of the CLI, so no other install is needed. Then a
 - "What did I ship in 2025? First person."
 - "Standup for yesterday" / "Weekly report" / "Release changelog for last month" / "Client activity report for January"
 
-The skill knows four ready-made styles: standup, weekly report, release changelog, and activity report with invoice detail. The last one gives two blocks: a short summary to paste into an activity report (CRA), and the exhaustive list of commits with their pull request links for the invoice. That list is grouped by theme by default, or by date, by type or flat on request. It also uses commit bodies and changed files to write better summaries than commit subjects alone allow.
+By default, the skill writes in the language you write to it in, and gives two blocks. The first is a short recap, about 600 characters of plain text, made to paste into an activity report. The second is the detailed work list: every commit with its pull request and ticket numbers, linked, grouped by theme by default, or by date, by type or flat on request. Other styles are available: standup, weekly report, release changelog, and the full CLI layout with stats. It also uses commit bodies and changed files to write better summaries than commit subjects alone allow.
 
 Language (`en`, `fr`, …) and voice (`I`, `we`, `neutral` such as "Implementation of…", or `nominal` such as "Mise en place de…") come from your request.
 
@@ -77,6 +77,9 @@ Options:
   --all-branches          Fetch commits from all branches, tags and HEAD
   --exclude-author <glob> Skip matching authors in team mode (repeatable, case-insensitive)
   --all-commits           Keep bot authors and release commits (skipped by default)
+  --pr-repo <owner/repo>  GitHub repository that "#N" references point to, for a
+                          mirror without a GitHub remote (single repo only; else
+                          git config git-recap.prRepo <owner/repo> in the repo)
   --init                  Initialize configuration
   -h, --help              Show this help
   -v, --version           Show version
@@ -223,11 +226,16 @@ Stats table, bullet list, and commit table. Hashes link to the commit on GitHub 
 
 When subjects reference pull or merge requests, the commit table gains a `PR` column with the last reference of each subject, the one a squash merge appends. `(#N)` links to a GitHub pull request and `(!N)` to a GitLab merge request. In a local clone whose `origin` is on GitLab and that also has a GitHub remote (a mirror), `(#N)` links to that GitHub repository. Otherwise a reference that has no page on the provider, such as `(#N)` on GitLab, is shown without a link.
 
+A mirror whose clone has no GitHub remote can name the GitHub repository its `#N` references point to:
+
+- `--pr-repo owner/repo` for one run, on a single repository;
+- `git config git-recap.prRepo owner/repo` inside the local clone, which also works in multi-repository recaps.
+
 ### JSON
 
 Structured output with `repo`, `url` (when the repository has a web page), `period`, `since`, `until`, `stats`, `bullets[]` and `commits[]` fields. In team mode, it has `global_stats` and `contributors[]`.
 
-Each commit has `hash`, `message`, `date` and `body`, plus `url` (its commit page) when the repository has one, and `pr` (`ref`, `number`, `url`) when its subject references a pull or merge request, following the same rules as the `PR` column (`url` is `null` without a page). For local repositories, it also has `files[]` (`path`, `additions`, `deletions`) with `additions`/`deletions` totals, and stats gain `lines_added`, `lines_deleted` and `files_changed`. This is what the agent skill reads. It adds `summary` (and `team_summary`) and rewrites `bullets`.
+Each commit has `hash`, `message`, `date` and `body`, plus `url` (its commit page) when the repository has one, and `pr` (`ref`, `number`, `url`) when its subject references a pull or merge request, following the same rules as the `PR` column (`url` is `null` without a page). `issues` lists the subject's other references (`ref`, `number`, `url`): a `#N` right after the conventional prefix (`fix(x): #12 — …`) and the earlier `(#N)` of the subject. They link to the issue page of the same repository. For local repositories, it also has `files[]` (`path`, `additions`, `deletions`) with `additions`/`deletions` totals, and stats gain `lines_added`, `lines_deleted` and `files_changed`. This is what the agent skill reads. It adds `summary` (and `team_summary`) and rewrites `bullets`.
 
 With the skill, the agent inserts a Summary section and rewritten bullets into these same layouts.
 

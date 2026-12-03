@@ -1386,6 +1386,37 @@ out=$(HOME="$reg_home" "$GIT_RECAP" -f markdown -m commits -p all -u "Recap Test
 assert_contains "GitLab mirror markdown links both kinds" "$out" \
     "[!7](https://gitlab.example.org/a/b/proj/-/merge_requests/7)"
 
+# Ticket references: a "#N" right after the conventional prefix and the
+# earlier "(#N)" of the subject, linked to issues; a color code is not one
+_reg_init "$reg_dir/issuerepo"
+_reg_commit "$reg_dir/issuerepo" 2025-01-10 "Recap Tester" "fix(banner): #12 — text in #161616 (#40) (#42)"
+git -C "$reg_dir/issuerepo" remote add origin https://github.com/owner/proj.git
+_issue_json() {
+    HOME="$reg_home" "$GIT_RECAP" -f json -m commits -p all -u "Recap Tester" "$@" "$reg_dir/issuerepo" 2>/dev/null \
+        | jq -r '.commits[0] | "\(.pr.ref) \(.pr.url)|" + ([.issues[] | "\(.ref) \(.url)"] | join(","))'
+}
+assert_eq "JSON issues are the other references, linked to issues" \
+    "#42 https://github.com/owner/proj/pull/42|#12 https://github.com/owner/proj/issues/12,#40 https://github.com/owner/proj/issues/40" \
+    "$(_issue_json)"
+
+# --pr-repo and git config git-recap.prRepo name the GitHub repository of "#N"
+git -C "$reg_dir/issuerepo" remote set-url origin git@gitlab.example.org:a/proj.git
+assert_eq "GitLab repo links #N to its own issues only" "#42 null|#12 https://gitlab.example.org/a/proj/-/issues/12,#40 https://gitlab.example.org/a/proj/-/issues/40" \
+    "$(_issue_json)"
+assert_eq "--pr-repo links #N to that GitHub repository" \
+    "#42 https://github.com/up/stream/pull/42|#12 https://github.com/up/stream/issues/12,#40 https://github.com/up/stream/issues/40" \
+    "$(_issue_json --pr-repo up/stream)"
+git -C "$reg_dir/issuerepo" config git-recap.prRepo cfg/repo
+assert_eq "git config git-recap.prRepo links #N to that repository" "#42 https://github.com/cfg/repo/pull/42" \
+    "$(_issue_json | cut -d'|' -f1)"
+assert_eq "--pr-repo wins over git config" "#42 https://github.com/up/stream/pull/42" \
+    "$(_issue_json --pr-repo up/stream | cut -d'|' -f1)"
+git -C "$reg_dir/issuerepo" config git-recap.prRepo "not a repo"
+err=$(HOME="$reg_home" "$GIT_RECAP" -f json -p all -u "Recap Tester" "$reg_dir/issuerepo" 2>&1 >/dev/null)
+assert_contains "invalid git config git-recap.prRepo is reported" "$err" "Ignoring git config git-recap.prRepo"
+assert_exit "--pr-repo must be owner/repo" 1 "$GIT_RECAP" -p all --pr-repo "bad" "$reg_dir/issuerepo"
+assert_exit "--pr-repo takes a single repository" 1 "$GIT_RECAP" -p all --pr-repo up/stream "$reg_dir/issuerepo" "$reg_dir/prrepo"
+
 _reg_init "$reg_dir/norefs"
 _reg_commit "$reg_dir/norefs" 2025-01-10 "Recap Tester" "feat: plain"
 out=$(HOME="$reg_home" "$GIT_RECAP" -f markdown -m commits -p all -u "Recap Tester" "$reg_dir/norefs" 2>/dev/null)

@@ -42,6 +42,7 @@ ARG_SINCE=""
 ARG_UNTIL=""
 ARG_EXCLUDE_AUTHORS=""  # newline-separated glob patterns
 ARG_ALL_COMMITS=false
+ARG_PR_REPO=""     # GitHub repository whose pull requests "(#N)" references are
 
 # Resolved values
 USER_NAME=""
@@ -53,6 +54,7 @@ REPO_WEB_URL=""
 REPO_COMMIT_URL=""  # Prefix of commit links (empty without a web URL)
 REPO_PR_URL=""      # Prefix of the links of "(#N)" references: GitHub pull requests
 REPO_MR_URL=""      # Prefix of the links of "(!N)" references: GitLab merge requests
+REPO_ISSUE_URL=""   # Prefix of the links of the other "#N" references (tickets)
 REPO_PROVIDER=""    # github or gitlab: the API a remote repo is read through
 REPO_HOST=""        # Host of that API (github.com, gitlab.com, a GitLab instance)
 BRANCH=""
@@ -282,11 +284,25 @@ _JQ_RECAP='
                url: (if $prefix == "" then null else $prefix + $p[1] end)}
           end;
 
+    # subject → [{ref, number, url}] for the references other than pr_ref: a
+    # "#N" right after the conventional prefix ("fix(x): #12 — ...") and every
+    # "(#N)" / "(!N)", in order, without duplicates. "#N" links to an issue.
+    def issue_refs:
+        pr_ref as $pr
+        | [(capture("^[^:]*:\\s*(?<s>[#!])(?<n>[0-9]+)(?![0-9A-Za-z])") | [.s, .n]),
+           scan("\\(([#!])([0-9]+)\\)")]
+        | map(.[0] + .[1]) | reduce .[] as $r ([]; if index([$r]) then . else . + [$r] end)
+        | map(select($pr == null or . != $pr.ref))
+        | map((.[1:]) as $n | (if .[0:1] == "#" then $issue_url else $mr_url end) as $prefix
+            | {ref: ., number: ($n | tonumber),
+               url: (if $prefix == "" then null else $prefix + $n end)});
+
     # row → commit object: links when the repository has them, then details
     def commit_object($m):
         {hash: .[0], message: .[1], date: .[2]}
         + (if $commit_url != "" then {url: ($commit_url + .[0])} else {} end)
         + ((.[1] | pr_ref) as $pr | if $pr then {pr: $pr} else {} end)
+        + ((.[1] | issue_refs) as $i | if ($i | length) > 0 then {issues: $i} else {} end)
         + ($m[.[0]] // {});
 
     # object → same object plus the bullets and commits the mode asks for
@@ -456,6 +472,9 @@ Usage:
   --exclude-author <glob> Skip commits from matching authors in team mode
                           (case-insensitive, repeatable, e.g. "*bot*")
   --all-commits           Keep bot authors and release commits (skipped by default)
+  --pr-repo <owner/repo>  GitHub repository that "#N" references point to, for a
+                          mirror without a GitHub remote (single repo only; else
+                          git config git-recap.prRepo <owner/repo> in the repo)
   --init                  Initialize configuration
   -h, --help              Show this help
   -v, --version           Show version
@@ -549,6 +568,7 @@ parse_args() {
             --exclude-author)
                 ARG_EXCLUDE_AUTHORS+="$(_value "$@")"$'\n'; shift 2 ;;
             --all-commits) ARG_ALL_COMMITS=true; shift ;;
+            --pr-repo)    ARG_PR_REPO="$(_value "$@")"; shift 2 ;;
             --team)       ARG_TEAM=true; shift ;;
             --all-branches) ARG_ALL_BRANCHES=true; shift ;;
             --init)       ARG_INIT=true; shift ;;
@@ -589,6 +609,13 @@ validate_args() {
 
     if [[ $ARG_REPO_COUNT -gt 1 && -n "$ARG_BRANCH" ]]; then
         die "-b applies to a single repository; with several repos each one uses its default branch"
+    fi
+
+    if [[ $ARG_REPO_COUNT -gt 1 && -n "$ARG_PR_REPO" ]]; then
+        die "--pr-repo applies to a single repository; with several repos set git config git-recap.prRepo in each local one"
+    fi
+    if [[ -n "$ARG_PR_REPO" && ! "$ARG_PR_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+        die "Invalid --pr-repo: $ARG_PR_REPO (expected owner/repo on GitHub)"
     fi
 
     # A leading dash would be read as an option by git log
@@ -839,13 +866,37 @@ _set_web_url() {
     if [[ "$REPO_PROVIDER" == "gitlab" ]]; then
         REPO_COMMIT_URL="${REPO_WEB_URL}/-/commit/"
         REPO_MR_URL="${REPO_WEB_URL}/-/merge_requests/"
+        REPO_ISSUE_URL="${REPO_WEB_URL}/-/issues/"
         # "(#N)" is a GitLab issue, not a merge request: no pull request link
         REPO_PR_URL=""
     else
         REPO_COMMIT_URL="${REPO_WEB_URL}/commit/"
         REPO_PR_URL="${REPO_WEB_URL}/pull/"
+        REPO_ISSUE_URL="${REPO_WEB_URL}/issues/"
         REPO_MR_URL=""
     fi
+}
+
+# _set_github_refs <owner/repo> : "#N" references are pull requests and issues
+# of that GitHub repository
+_set_github_refs() {
+    REPO_PR_URL="https://github.com/$1/pull/"
+    REPO_ISSUE_URL="https://github.com/$1/issues/"
+}
+
+# _set_pr_repo : --pr-repo, else the local repo's git config git-recap.prRepo,
+# names the GitHub repository of "#N" references (a GitLab mirror of a GitHub
+# project whose clone has no GitHub remote)
+_set_pr_repo() {
+    local pr_repo="$ARG_PR_REPO"
+    if [[ -z "$pr_repo" && "$REPO_MODE" == "local" ]]; then
+        pr_repo=$(git -C "$LOCAL_REPO_DIR" config --get git-recap.prRepo 2>/dev/null || true)
+        if [[ -n "$pr_repo" && ! "$pr_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            warn "Ignoring git config git-recap.prRepo: $pr_repo (expected owner/repo on GitHub)"
+            pr_repo=""
+        fi
+    fi
+    [[ -z "$pr_repo" ]] || _set_github_refs "$pr_repo"
 }
 
 # _set_mirror_pr_url <dir> : when the local repo's origin is not on GitHub but
@@ -859,7 +910,7 @@ _set_mirror_pr_url() {
         parsed=$(_parse_remote_url "$(git -C "$1" remote get-url "$remote" 2>/dev/null || true)") || continue
         IFS=$'\t' read -r provider host path <<< "$parsed"
         if [[ "$provider" == "github" && -n "$path" ]]; then
-            REPO_PR_URL="https://${host}/${path}/pull/"
+            _set_github_refs "$path"
             return 0
         fi
     done < <(git -C "$1" remote 2>/dev/null)
@@ -891,7 +942,7 @@ resolve_repo() {
         LOCAL_REPO_DIR="$dir"
         REPO_NAME="$(basename "$dir")"
         REPO_FULL="$REPO_NAME"
-        REPO_WEB_URL="" REPO_COMMIT_URL="" REPO_PR_URL="" REPO_MR_URL=""
+        REPO_WEB_URL="" REPO_COMMIT_URL="" REPO_PR_URL="" REPO_MR_URL="" REPO_ISSUE_URL=""
         # An origin on GitHub or GitLab gives the commits their links
         parsed=$(_parse_remote_url "$(git -C "$dir" remote get-url origin 2>/dev/null || true)") || parsed=""
         IFS=$'\t' read -r provider host path <<< "$parsed"
@@ -901,6 +952,7 @@ resolve_repo() {
             _set_web_url
         fi
         _set_mirror_pr_url "$dir"
+        _set_pr_repo
         info "Local repo: $REPO_FULL"
         return
     fi
@@ -944,6 +996,7 @@ resolve_repo() {
     REPO_FULL="$repo"
     REPO_NAME="${REPO_FULL##*/}"
     _set_web_url
+    _set_pr_repo
     info "Repo: ${REPO_FULL}${via}"
 }
 
@@ -1549,6 +1602,7 @@ format_json() {
         --arg commit_url "$REPO_COMMIT_URL" \
         --arg pr_url "$REPO_PR_URL" \
         --arg mr_url "$REPO_MR_URL" \
+        --arg issue_url "$REPO_ISSUE_URL" \
         --arg repo "$REPO_FULL" \
         --arg repo_name "$REPO_NAME" \
         --arg period "$PERIOD_LABEL" \
@@ -1809,6 +1863,7 @@ output_team_json() {
         --arg commit_url "$REPO_COMMIT_URL" \
         --arg pr_url "$REPO_PR_URL" \
         --arg mr_url "$REPO_MR_URL" \
+        --arg issue_url "$REPO_ISSUE_URL" \
         --arg repo "$REPO_FULL" \
         --arg repo_name "$REPO_NAME" \
         --arg period "$PERIOD_LABEL" \
@@ -2233,7 +2288,7 @@ format_multi_json() {
         --argjson aliases "$(_identity_aliases)" \
         --argjson d '[]' \
         --arg mode "$ARG_MODE" \
-        --arg web_url "" --arg commit_url "" --arg pr_url "" --arg mr_url "" \
+        --arg web_url "" --arg commit_url "" --arg pr_url "" --arg mr_url "" --arg issue_url "" \
         --arg period "$PERIOD_LABEL" \
         --arg since "$SINCE" \
         --arg until "$UNTIL" \
