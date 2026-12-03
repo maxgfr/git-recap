@@ -51,6 +51,8 @@ REPO_MODE=""  # local or remote
 LOCAL_REPO_DIR=""
 REPO_WEB_URL=""
 REPO_COMMIT_URL=""  # Prefix of commit links (empty without a web URL)
+REPO_PR_URL=""      # Prefix of the links of "(#N)" references: GitHub pull requests
+REPO_MR_URL=""      # Prefix of the links of "(!N)" references: GitLab merge requests
 REPO_PROVIDER=""    # github or gitlab: the API a remote repo is read through
 REPO_HOST=""        # Host of that API (github.com, gitlab.com, a GitLab instance)
 BRANCH=""
@@ -270,14 +272,38 @@ _JQ_RECAP='
     def with_change_stats($rows; $m; $key):
         ($rows | change_stats($m)) as $ch | if $ch then .[$key] += $ch else . end;
 
+    # subject → {ref, number, url} for its last "(#N)" or "(!N)" reference
+    # (see _pr_ref), or null
+    def pr_ref:
+        ([scan("\\(([#!])([0-9]+)\\)")] | last) as $p
+        | if $p == null then null else
+            (if $p[0] == "#" then $pr_url else $mr_url end) as $prefix
+            | {ref: ($p[0] + $p[1]), number: ($p[1] | tonumber),
+               url: (if $prefix == "" then null else $prefix + $p[1] end)}
+          end;
+
+    # row → commit object: links when the repository has them, then details
+    def commit_object($m):
+        {hash: .[0], message: .[1], date: .[2]}
+        + (if $commit_url != "" then {url: ($commit_url + .[0])} else {} end)
+        + ((.[1] | pr_ref) as $pr | if $pr then {pr: $pr} else {} end)
+        + ($m[.[0]] // {});
+
     # object → same object plus the bullets and commits the mode asks for
     def with_content($rows; $m):
         [$rows[] | .[1] | select(length > 0)] as $bullets
         | if ($mode == "bullets" or $mode == "all") and ($bullets | length) > 0
             then . + {bullets: $bullets} else . end
         | if ($mode == "commits" or $mode == "all") and ($rows | length) > 0
-            then . + {commits: ($rows | map({hash: .[0], message: .[1], date: .[2]} + ($m[.[0]] // {})))}
+            then . + {commits: ($rows | map(commit_object($m)))}
             else . end;
+
+    # object → same object with the repository web URL after repo_name, when known
+    def with_url:
+        if $web_url == "" then . else to_entries
+            | (map(.key) | index("repo_name") + 1) as $i
+            | .[0:$i] + [{key: "url", value: $web_url}] + .[$i:]
+            | from_entries end;
 '
 
 # _stats_json <stats> → the compute_stats fields as a JSON array:
@@ -807,14 +833,51 @@ _is_github_or_local() {
     [[ "$parsed" == github$'\t'* ]]
 }
 
-# _set_web_url : web and commit link URLs of REPO_FULL on REPO_HOST
+# _set_web_url : web, commit and pull/merge request link URLs of REPO_FULL on REPO_HOST
 _set_web_url() {
     REPO_WEB_URL="https://${REPO_HOST}/${REPO_FULL}"
     if [[ "$REPO_PROVIDER" == "gitlab" ]]; then
         REPO_COMMIT_URL="${REPO_WEB_URL}/-/commit/"
+        REPO_MR_URL="${REPO_WEB_URL}/-/merge_requests/"
+        # "(#N)" is a GitLab issue, not a merge request: no pull request link
+        REPO_PR_URL=""
     else
         REPO_COMMIT_URL="${REPO_WEB_URL}/commit/"
+        REPO_PR_URL="${REPO_WEB_URL}/pull/"
+        REPO_MR_URL=""
     fi
+}
+
+# _set_mirror_pr_url <dir> : when the local repo's origin is not on GitHub but
+# another remote is (a GitLab mirror of a GitHub project), "(#N)" references
+# are pull requests of that GitHub repository
+_set_mirror_pr_url() {
+    local remote parsed provider host path
+    [[ -z "$REPO_PR_URL" ]] || return 0
+    while IFS= read -r remote; do
+        [[ -n "$remote" && "$remote" != "origin" ]] || continue
+        parsed=$(_parse_remote_url "$(git -C "$1" remote get-url "$remote" 2>/dev/null || true)") || continue
+        IFS=$'\t' read -r provider host path <<< "$parsed"
+        if [[ "$provider" == "github" && -n "$path" ]]; then
+            REPO_PR_URL="https://${host}/${path}/pull/"
+            return 0
+        fi
+    done < <(git -C "$1" remote 2>/dev/null)
+    return 0
+}
+
+# _pr_ref <subject> → "<ref> TAB <url>" for the last "(#N)" or "(!N)" of the
+# subject (squash merges append the pull request last), url empty when the
+# repository has no link for that kind of reference; nothing without one
+_pr_ref() {
+    local re='^.*\(([#!])([0-9]+)\)' url=""
+    [[ "$1" =~ $re ]] || return 0
+    if [[ "${BASH_REMATCH[1]}" == "#" ]]; then
+        [[ -n "$REPO_PR_URL" ]] && url="${REPO_PR_URL}${BASH_REMATCH[2]}"
+    else
+        [[ -n "$REPO_MR_URL" ]] && url="${REPO_MR_URL}${BASH_REMATCH[2]}"
+    fi
+    printf '%s%s\t%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "$url"
 }
 
 resolve_repo() {
@@ -828,7 +891,7 @@ resolve_repo() {
         LOCAL_REPO_DIR="$dir"
         REPO_NAME="$(basename "$dir")"
         REPO_FULL="$REPO_NAME"
-        REPO_WEB_URL="" REPO_COMMIT_URL=""
+        REPO_WEB_URL="" REPO_COMMIT_URL="" REPO_PR_URL="" REPO_MR_URL=""
         # An origin on GitHub or GitLab gives the commits their links
         parsed=$(_parse_remote_url "$(git -C "$dir" remote get-url origin 2>/dev/null || true)") || parsed=""
         IFS=$'\t' read -r provider host path <<< "$parsed"
@@ -837,6 +900,7 @@ resolve_repo() {
             REPO_NAME="${REPO_FULL##*/}"
             _set_web_url
         fi
+        _set_mirror_pr_url "$dir"
         info "Local repo: $REPO_FULL"
         return
     fi
@@ -896,6 +960,20 @@ _local_ref_exists() {
     [[ "$(printf '%s\n' "$types" | sort -u)" == "commit" ]]
 }
 
+# _warn_if_behind : warns when the local branch being recapped is behind its
+# upstream (as of the last fetch): commits already pushed by others, or merged
+# through pull requests, would be missing from the recap
+_warn_if_behind() {
+    local upstream behind
+    upstream=$(git -C "$LOCAL_REPO_DIR" rev-parse --abbrev-ref --symbolic-full-name "${BRANCH}@{upstream}" 2>/dev/null) || return 0
+    [[ -n "$upstream" ]] || return 0
+    behind=$(git -C "$LOCAL_REPO_DIR" rev-list --count "${BRANCH}..${upstream}" -- 2>/dev/null) || return 0
+    if [[ "$behind" =~ ^[0-9]+$ && "$behind" -gt 0 ]]; then
+        warn "$BRANCH is $behind commit(s) behind $upstream (as of the last fetch): pass -b $upstream to recap it"
+    fi
+    return 0
+}
+
 detect_default_branch() {
     if [[ "$ARG_ALL_BRANCHES" == true ]]; then
         BRANCH="__all__"
@@ -925,6 +1003,7 @@ detect_default_branch() {
             BRANCH=$(git -C "$LOCAL_REPO_DIR" branch --show-current 2>/dev/null || true)
         fi
         [[ -z "$BRANCH" ]] && BRANCH="HEAD"
+        _warn_if_behind
     elif [[ "$REPO_PROVIDER" == "gitlab" ]]; then
         # An empty project has no default branch (and nothing to list)
         BRANCH=$(_gitlab_get "$(_gl_project)" '.default_branch // empty') || exit 1
@@ -1346,15 +1425,31 @@ _print_commits_text() {
 }
 
 # _print_commits_markdown <rows> : commit table; hashes link to the repository
-# when it has a web URL, and pipes are escaped so they stay inside their cell
+# when it has a web URL, and pipes are escaped so they stay inside their cell.
+# When a subject references a pull or merge request ("(#N)", "(!N)"), a PR
+# column gives it, linked when the repository has links for that kind.
 _print_commits_markdown() {
-    local hash msg date ref
-    echo "| Date | Hash | Message |"
-    echo "|------|------|---------|"
+    local hash msg date ref pr pr_ref pr_url with_pr=false
+    local re='\(([#!])([0-9]+)\)'
+    [[ "$(cut -f2 <<< "$1")" =~ $re ]] && with_pr=true
+    if [[ "$with_pr" == true ]]; then
+        echo "| Date | Hash | PR | Message |"
+        echo "|------|------|----|---------|"
+    else
+        echo "| Date | Hash | Message |"
+        echo "|------|------|---------|"
+    fi
     while IFS=$'\t' read -r hash msg date; do
         ref="$hash"
         [[ -n "$REPO_COMMIT_URL" ]] && ref="[${hash}](${REPO_COMMIT_URL}${hash})"
-        printf '| %s | %s | %s |\n' "$date" "$ref" "${msg//|/\\|}"
+        if [[ "$with_pr" == true ]]; then
+            pr=""
+            IFS=$'\t' read -r pr_ref pr_url <<< "$(_pr_ref "$msg")"
+            if [[ -n "$pr_ref" && -n "$pr_url" ]]; then pr="[${pr_ref}](${pr_url})"; else pr="$pr_ref"; fi
+            printf '| %s | %s | %s | %s |\n' "$date" "$ref" "$pr" "${msg//|/\\|}"
+        else
+            printf '| %s | %s | %s |\n' "$date" "$ref" "${msg//|/\\|}"
+        fi
     done <<< "$1"
 }
 
@@ -1450,6 +1545,10 @@ format_json() {
     printf '%s\n' "$commits" | jq -R -s \
         --slurpfile d "$DETAILS_FILE" \
         --arg mode "$ARG_MODE" \
+        --arg web_url "$REPO_WEB_URL" \
+        --arg commit_url "$REPO_COMMIT_URL" \
+        --arg pr_url "$REPO_PR_URL" \
+        --arg mr_url "$REPO_MR_URL" \
         --arg repo "$REPO_FULL" \
         --arg repo_name "$REPO_NAME" \
         --arg period "$PERIOD_LABEL" \
@@ -1468,6 +1567,7 @@ format_json() {
             user: $user,
             stats: ($stats | stats_object)
         }
+        | with_url
         | with_change_stats($rows; $m; "stats")
         | with_content($rows; $m)' \
         || die "Could not build the JSON output"
@@ -1705,6 +1805,10 @@ output_team_json() {
         --slurpfile authors "$WORK_DIR/authors.json" \
         --slurpfile author_stats "$WORK_DIR/author_stats.json" \
         --arg mode "$ARG_MODE" \
+        --arg web_url "$REPO_WEB_URL" \
+        --arg commit_url "$REPO_COMMIT_URL" \
+        --arg pr_url "$REPO_PR_URL" \
+        --arg mr_url "$REPO_MR_URL" \
         --arg repo "$REPO_FULL" \
         --arg repo_name "$REPO_NAME" \
         --arg period "$PERIOD_LABEL" \
@@ -1734,6 +1838,7 @@ output_team_json() {
                 | with_content($own; $m)
             ]
         }
+        | with_url
         | with_change_stats($rows; $m; "global_stats")' \
         || die "Could not build the JSON output"
 }
@@ -1771,7 +1876,10 @@ format_empty_recap() {
                 --arg until "$UNTIL" \
                 --arg user "$USER_NAME" \
                 --arg team "$ARG_TEAM" \
-                '{repo: $repo, repo_name: $repo_name, period: $period, since: $since, until: $until}
+                --arg web_url "$REPO_WEB_URL" \
+                '{repo: $repo, repo_name: $repo_name}
+                 + (if $web_url != "" then {url: $web_url} else {} end)
+                 + {period: $period, since: $since, until: $until}
                  + if $team == "true" then {team: true, contributors: []} else {user: $user, commits: []} end'
             ;;
         *)
@@ -2125,6 +2233,7 @@ format_multi_json() {
         --argjson aliases "$(_identity_aliases)" \
         --argjson d '[]' \
         --arg mode "$ARG_MODE" \
+        --arg web_url "" --arg commit_url "" --arg pr_url "" --arg mr_url "" \
         --arg period "$PERIOD_LABEL" \
         --arg since "$SINCE" \
         --arg until "$UNTIL" \

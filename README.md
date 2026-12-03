@@ -221,15 +221,19 @@ git recap maxgfr/subtool
 
 Stats table, bullet list, and commit table. Hashes link to the commit on GitHub or GitLab (`/-/commit/`) for remote repositories, and for local repositories whose `origin` points to one of them. A `|` inside a table cell is written as `\|`.
 
+When subjects reference pull or merge requests, the commit table gains a `PR` column with the last reference of each subject, the one a squash merge appends. `(#N)` links to a GitHub pull request and `(!N)` to a GitLab merge request. In a local clone whose `origin` is on GitLab and that also has a GitHub remote (a mirror), `(#N)` links to that GitHub repository. Otherwise a reference that has no page on the provider, such as `(#N)` on GitLab, is shown without a link.
+
 ### JSON
 
-Structured output with `repo`, `period`, `since`, `until`, `stats`, `bullets[]` and `commits[]` fields. In team mode, it has `global_stats` and `contributors[]`.
+Structured output with `repo`, `url` (when the repository has a web page), `period`, `since`, `until`, `stats`, `bullets[]` and `commits[]` fields. In team mode, it has `global_stats` and `contributors[]`.
 
-Each commit has `hash`, `message`, `date` and `body`. For local repositories, it also has `files[]` (`path`, `additions`, `deletions`) with `additions`/`deletions` totals, and stats gain `lines_added`, `lines_deleted` and `files_changed`. This is what the agent skill reads. It adds `summary` (and `team_summary`) and rewrites `bullets`.
+Each commit has `hash`, `message`, `date` and `body`, plus `url` (its commit page) when the repository has one, and `pr` (`ref`, `number`, `url`) when its subject references a pull or merge request, following the same rules as the `PR` column (`url` is `null` without a page). For local repositories, it also has `files[]` (`path`, `additions`, `deletions`) with `additions`/`deletions` totals, and stats gain `lines_added`, `lines_deleted` and `files_changed`. This is what the agent skill reads. It adds `summary` (and `team_summary`) and rewrites `bullets`.
 
 With the skill, the agent inserts a Summary section and rewritten bullets into these same layouts.
 
 ## Errors
+
+When a local branch is behind its upstream as of the last fetch, a warning on stderr says by how many commits and which revision to pass with `-b` (for example `-b origin/main`): commits merged through pull requests since the last pull would otherwise be missing.
 
 A missing repository or branch, a rate limit, an authentication problem or a failing `git log` stops git-recap with a message on stderr and exit code 1. "No commits found" (exit 0) only means that the period really has no matching commits.
 

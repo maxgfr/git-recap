@@ -1348,6 +1348,59 @@ out=$(HOME="$reg_home" "$GIT_RECAP" -f markdown -m commits -p all -u "Recap Test
 assert_contains "local clone from an unsupported host is still read" "$out" "feat: local gitlab commit"
 assert_not_contains "local clone from an unsupported host has no commit links" "$out" "]("
 assert_contains "local clone from an unsupported host is named after its directory" "$(cat "$reg_dir/bb.err")" "Local repo: glrepo"
+
+# Pull and merge request references: the last "(#N)" / "(!N)" of a subject,
+# linked to the provider's pull or merge request page
+_reg_init "$reg_dir/prrepo"
+_reg_commit "$reg_dir/prrepo" 2025-01-10 "Recap Tester" "fix: ticket then pull request (#40) (#42)"
+_reg_commit "$reg_dir/prrepo" 2025-01-11 "Recap Tester" "feat: gitlab merge request (!7)"
+_reg_commit "$reg_dir/prrepo" 2025-01-12 "Recap Tester" "chore: no reference"
+git -C "$reg_dir/prrepo" remote add origin https://github.com/owner/proj.git
+_pr_json() {
+    HOME="$reg_home" "$GIT_RECAP" -f json -m commits -p all -u "Recap Tester" "$reg_dir/prrepo" 2>/dev/null \
+        | jq -r "$1"
+}
+assert_eq "JSON has the repository web URL" "https://github.com/owner/proj" "$(_pr_json '.url')"
+assert_eq "JSON commits link to their commit page" \
+    "https://github.com/owner/proj/commit/$(git -C "$reg_dir/prrepo" log -1 --format=%h)" "$(_pr_json '.commits[0].url')"
+assert_eq "JSON pr is the last reference of the subject" "#42|42|https://github.com/owner/proj/pull/42" \
+    "$(_pr_json '.commits[] | select(.message | startswith("fix:")) | .pr | "\(.ref)|\(.number)|\(.url)"')"
+assert_eq "JSON pr is absent without a reference" "null" \
+    "$(_pr_json '.commits[] | select(.message | startswith("chore:")) | .pr')"
+assert_eq "GitHub repo has no link for a merge request reference" "!7|null" \
+    "$(_pr_json '.commits[] | select(.message | startswith("feat:")) | .pr | "\(.ref)|\(.url)"')"
+out=$(HOME="$reg_home" "$GIT_RECAP" -f markdown -m commits -p all -u "Recap Tester" "$reg_dir/prrepo" 2>/dev/null)
+assert_contains "markdown commit table has a PR column" "$out" "| Date | Hash | PR | Message |"
+assert_contains "markdown PR column links the pull request" "$out" "| [#42](https://github.com/owner/proj/pull/42) | fix:"
+assert_contains "markdown PR column is empty without a reference" "$out" "|  | chore: no reference |"
+
+git -C "$reg_dir/prrepo" remote set-url origin git@gitlab.example.org:a/b/proj.git
+assert_eq "GitLab repo links merge requests" "https://gitlab.example.org/a/b/proj/-/merge_requests/7" \
+    "$(_pr_json '.commits[] | select(.message | startswith("feat:")) | .pr.url')"
+assert_eq "GitLab repo does not link #N (a GitLab issue)" "null" \
+    "$(_pr_json '.commits[] | select(.message | startswith("fix:")) | .pr.url')"
+git -C "$reg_dir/prrepo" remote add github git@github.com:owner/mirror.git
+assert_eq "GitLab mirror links #N to its GitHub remote" "https://github.com/owner/mirror/pull/42" \
+    "$(_pr_json '.commits[] | select(.message | startswith("fix:")) | .pr.url')"
+out=$(HOME="$reg_home" "$GIT_RECAP" -f markdown -m commits -p all -u "Recap Tester" "$reg_dir/prrepo" 2>/dev/null)
+assert_contains "GitLab mirror markdown links both kinds" "$out" \
+    "[!7](https://gitlab.example.org/a/b/proj/-/merge_requests/7)"
+
+_reg_init "$reg_dir/norefs"
+_reg_commit "$reg_dir/norefs" 2025-01-10 "Recap Tester" "feat: plain"
+out=$(HOME="$reg_home" "$GIT_RECAP" -f markdown -m commits -p all -u "Recap Tester" "$reg_dir/norefs" 2>/dev/null)
+assert_contains "markdown has no PR column without references" "$out" "| Date | Hash | Message |"
+assert_eq "JSON has no url without a web URL" "null" \
+    "$(HOME="$reg_home" "$GIT_RECAP" -f json -p all -u "Recap Tester" "$reg_dir/norefs" 2>/dev/null | jq -r '.url')"
+
+# A local branch behind its upstream is reported, with the revision to pass
+git clone -q "$reg_dir/norefs" "$reg_dir/behind" 2>/dev/null
+_reg_commit "$reg_dir/norefs" 2025-01-11 "Recap Tester" "feat: pushed later"
+git -C "$reg_dir/behind" fetch -q origin
+err=$(HOME="$reg_home" "$GIT_RECAP" -p all -u "Recap Tester" "$reg_dir/behind" 2>&1 >/dev/null)
+assert_contains "behind branch is reported" "$err" "main is 1 commit(s) behind origin/main"
+err=$(HOME="$reg_home" "$GIT_RECAP" -p all -u "Recap Tester" "$reg_dir/norefs" 2>&1 >/dev/null)
+assert_not_contains "up-to-date branch is not reported" "$err" "behind"
 err=$(_gl_run -p all https://codeberg.org/a/b 2>&1 >/dev/null)
 assert_eq "remote repo on an unsupported host exits 1" "1" "$?"
 assert_contains "remote repo on an unsupported host is reported" "$err" \

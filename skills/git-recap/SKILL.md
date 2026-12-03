@@ -1,6 +1,6 @@
 ---
 name: git-recap
-description: Generate a work recap from git commits — a written summary plus clean bullet points, for one person or a whole team, over a period (this month, last week, a year...). Use when the user asks for a recap, standup update, weekly report, release changelog, client/activity report, or "what did I/we do" over a period on one or several local, GitHub or GitLab repositories.
+description: Generate a work recap from git commits — a written summary plus clean bullet points linked to their pull requests and commits, for one person or a whole team, over a period (this month, last week, a year...). Use when the user asks for a recap, standup update, weekly report, release changelog, client/activity report (CRA), invoice or timesheet detail, or "what did I/we do" over a period on one or several local, GitHub or GitLab repositories.
 ---
 
 # git-recap
@@ -35,7 +35,10 @@ Writing options come from the request, not from the CLI:
 
 ## 3. Collect the data
 
-Run the CLI read-only and never modify the repository. stdout is the data; stderr carries diagnostics such as the detected user, branch and period.
+Run the CLI read-only and never modify the repository (no pull, no checkout). stdout is the data; stderr carries diagnostics such as the detected user, branch and period. Read stderr:
+
+- `!! main is N commit(s) behind origin/main`: the local branch is stale, and work merged through pull requests since the last pull is missing. Run again with `-b origin/main` (single repository) or `--all-branches` (several repositories).
+- `!! No commits found for <user>`: before reporting an empty period, check that the user does not commit under other names or emails (`git -C <dir> log --since=<since> --format='%an <%ae>' | sort | uniq -c`). If they do, run again with `-u` set to the matching identity.
 
 ```bash
 git-recap -f json -m all -p <period> [-u <user>] [--team] [-b <branch>|--all-branches] <repo> [<repo>...]
@@ -46,6 +49,8 @@ With several repositories, pass them all in one run. The JSON then has `repos_co
 - In single-user mode, the JSON has `repo`, `period`, `since`, `until`, `user`, `stats`, `bullets[]` (raw messages) and `commits[]`.
 - In team mode, it has `global_stats` plus `contributors[]`, each with `user`, `stats`, `bullets[]` and `commits[]`.
 - Each commit has `hash`, `message` (subject), `date` and `body`. For local repositories it also has `files[]` (`path`, `additions`, `deletions`), `additions` and `deletions`. Stats then include `lines_added`, `lines_deleted` and `files_changed`.
+- Links: each repository document has `url` (its web page) when its host is known, and each commit has `url` (its commit page). A commit whose subject references a pull or merge request has `pr`: `ref` (`#42` or `!7`), `number` and `url`. `pr` is the **last** reference of the subject, which is the pull request a squash merge appends; earlier references (`fix: … (#40) (#42)`) are tickets or the original pull request of a backport. `pr.url` is `null` when the provider has no page for that kind of reference, such as `#N` in a GitLab project that is not a mirror of a GitHub one. Then show the bare `ref` and never build a URL yourself.
+- With `--all-branches`, commits can come from branches that are not merged yet. When the recap is used for billing or reporting, check each commit against the default branch (`git -C <dir> merge-base --is-ancestor <hash> origin/<default>`). Flag the ones outside it, with the state of their pull request when `gh pr view <number> -R <owner/repo> --json state,baseRefName` can tell (open, or merged into another branch).
 - Merge commits, bot authors (`*[bot]`, `*-bot`) and release commits (`chore(release)…`, bare version numbers) are already filtered out.
 - If `commits` / `contributors` is empty, say that no commits were found for the period and stop. Never invent commits. With several repositories, stop only when every repository is empty; otherwise say which ones had no commits.
 
@@ -59,8 +64,9 @@ Use the bodies and changed files to understand **why** and **where** a change ha
 - One bullet per commit, preserving the order of the commit messages.
 - Do not group, merge or deduplicate entries: every commit must appear.
 - Rephrase in clear, professional language.
-- Remove conventional commit prefixes (`feat:`, `fix:`, `chore:`, etc.).
+- Remove conventional commit prefixes (`feat:`, `fix:`, `chore:`, etc.) and the trailing `(#N)` references: the reference goes in the links, not in the sentence.
 - No headers or categories, just the items.
+- In markdown, end each bullet with its links, taken from the JSON and never invented: ` ([#42](<pr.url>) · [a1b2c3d](<commit url>))`. Use the bare `#42` when `pr.url` is `null`, and only the commit link when there is no `pr`. In text output, end the bullet with ` (#42)` when there is a `pr`.
 
 **Voice**:
 - `I`: first-person singular, presenting the work as the author's own accomplishments.
@@ -75,17 +81,53 @@ Default to the standard recap (summary plus one bullet per commit, rendered as i
 - **Standup** ("standup", "daily", "what did I do yesterday"): default period is the previous working day (Friday on a Monday), via `--since/--until`. Output: **Yesterday**, 3–6 short bullets, grouping related commits is allowed here. Then **Today** and **Blockers**, which are left for the user to fill in unless they told you. Keep it under ~120 words.
 - **Weekly report** ("weekly", "this week"): `-p current-week` or `-p last-week`. Output: a 2–3 sentence overview, then bullets grouped under **Shipped**, **Fixed**, **In progress** (wip/draft/partial commits) and **Maintenance** (chore, ci, deps, docs), plus one line of key stats (commits, active days, lines changed when available).
 - **Release changelog** ("changelog", "release notes"): conventional-commit sections **Features**, **Fixes**, **Performance**, **Refactoring**, **Documentation**, **Other**. Use one bullet per user-visible change (merging duplicates is allowed here), with the commit hash in parentheses. Put **Breaking changes** first when a body contains `BREAKING CHANGE`.
-- **Client / activity report** ("client report", "activity report", "compte rendu d'activité", "CRA"): non-technical language for a non-developer reader. Use themes and outcomes instead of file names or commit jargon, and leave out internal chores (ci, deps, refactors). Add the active days and the date range. Default voice is `nominal` in French and `neutral` otherwise.
+- **Client / activity report** ("client report", "activity report", "compte rendu d'activité", "CRA"): non-technical language for a non-developer reader. Use themes and outcomes instead of file names or commit jargon, and leave out internal chores (ci, deps, refactors). Add the active days and the date range. Default voice is `nominal` in French and `neutral` otherwise. Keep it short: it is usually pasted into a form field that cuts long text, so aim for 4–6 lines (one line per theme) and plain lists rather than headings and tables.
+- **Invoice / timesheet detail** ("invoice", "billing", "timesheet", "facture", "détail pour la facture", "CRA détaillé"): two parts.
+  1. **Short summary**: the client report above in at most ~600 characters, ending with one line of totals (commits, active days, date range).
+  2. **Complete list**: every commit, internal chores included, since this is what gets billed. One section per repository, oldest commit first, with the commit count in the heading. Write one line per commit: `- [#42](<pr.url>) : <rewritten description> (DD/MM)`. Use the commit link (`[a1b2c3d](<url>)`) when there is no `pr`, and say so ("no pull request, direct commit"). Group lines under a date or theme sub-heading only when a day has many commits.
+  3. End with short notes: which number was kept when a subject carries several (the last one, the merged pull request); which commits are not on the default branch yet (step 3); and which commits, if any, were left out of the summary but kept in the list.
 
 ## 6. Render the output
 
 Reuse the CLI's own layout so stats tables and commit links stay identical:
 
 - **markdown / text**: run the same command with `-f markdown` or `-f text`. In that output:
+  - Keep the `Commits` table as the CLI prints it: it already links every commit and, when subjects reference pull or merge requests, has a `PR` column with their links.
   - Insert a `## Summary` section (text: `--- Summary ---`) right after the stats section.
   - In team mode, insert `## Team Summary` (text: `--- Team Summary ---`) after the overview, and a per-contributor `### Summary` (text: `  Summary:`) before each contributor's changes.
-  - Replace each raw item of the `Changes` lists with your rewritten bullet, keeping the same order and count.
+  - Replace each raw item of the `Changes` lists with your rewritten bullet and its links (step 4), keeping the same order and count.
   - With several repositories, insert the global `## Summary` (text: `--- Summary ---`) after the `Repositories` table (after `Contributors` in team mode), and each repository's `### Summary` (text: `  Summary:`) right after its one-line stats. Rewritten bullets go in each repository's `### Changes` (text: `  Changes:`).
 - **json**: take the JSON from step 3. Add `summary` and replace `bullets` with your bullets. In team mode, add a top-level `team_summary` and a `summary` per contributor. With several repositories, add a top-level `summary` and apply these rules to each `repos[]` entry.
+
+A single-repository markdown recap then reads:
+
+```markdown
+# Monthly Recap - proj - November 2026
+
+## Stats
+
+| Metric | Value |
+|--------|-------|
+| Total commits | 2 |
+| ... | ... |
+
+## Summary
+
+Hardening of the checkout flow and faster search results.
+
+## Changes
+
+- Validation of the payment form before submission ([#42](https://github.com/owner/proj/pull/42) · [a1b2c3d](https://github.com/owner/proj/commit/a1b2c3d))
+- Caching of search results ([e4f5a6b](https://github.com/owner/proj/commit/e4f5a6b))
+
+## Commits
+
+| Date | Hash | PR | Message |
+|------|------|----|---------|
+| 2026-11-20 | [a1b2c3d](https://github.com/owner/proj/commit/a1b2c3d) | [#42](https://github.com/owner/proj/pull/42) | fix(checkout): validate the payment form (#42) |
+| 2026-11-18 | [e4f5a6b](https://github.com/owner/proj/commit/e4f5a6b) |  | perf(search): cache results |
+```
+
+The styles of step 5 have their own layout and do not reuse this one, but they keep the same links.
 
 If the user asked for a file, write the final recap there. Otherwise show it in the reply.
