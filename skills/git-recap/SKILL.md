@@ -13,14 +13,14 @@ Use the newer of the `git-recap` on the `PATH` and the copy bundled with this sk
 
 ```bash
 bundled="<skill-dir>/scripts/git-recap.sh"
-cli="bash $bundled"
+cli=(bash "$bundled")
 if command -v git-recap >/dev/null; then
   a=$(git-recap -v | awk '{print $2}'); b=$(bash "$bundled" -v | awk '{print $2}')
-  [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | tail -1)" = "$a" ] && cli=git-recap
+  [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | tail -1)" = "$a" ] && cli=(git-recap)
 fi
 ```
 
-Then run `$cli` wherever this skill says `git-recap`. Requirements: `git` and `jq`, plus an authenticated `gh` for remote GitHub repositories, and `curl` for GitLab projects (private ones need `GITLAB_TOKEN` with the `read_api` scope, or a `glab` login for that host).
+In the same Bash or zsh process run `"${cli[@]}"` wherever this skill says `git-recap`. Requirements: `git` and `jq`, plus an authenticated `gh` for remote GitHub repositories, and `curl` for GitLab projects (private ones need `GITLAB_TOKEN` with the `read_api` scope, or a `glab` login for that host).
 
 ## 2. Map the request to flags
 
@@ -37,7 +37,7 @@ Then run `$cli` wherever this skill says `git-recap`. Requirements: `git` and `j
 | Branch / all branches | `-b <branch>` / `--all-branches` |
 | Keep bots and release commits (skipped by default) | `--all-commits` |
 
-For relative dates ("yesterday", "since Monday"), compute the absolute dates yourself and pass `--since`/`--until`.
+Explicit dates take priority. For "yesterday", set `--since` and `--until` to the previous calendar date in the user’s timezone, even on Monday.
 
 Writing options come from the request, not from the CLI:
 
@@ -95,12 +95,12 @@ Use the bodies and changed files to understand **why** and **where** a change ha
 
 By default, a recap is the **recap and detailed work list** below. Use another style when the request names it: the CLI layout of step 6 ("full report", "markdown/JSON file", "with stats"), or the standup, weekly report and release changelog. The step 4 voice and language rules still apply, and you still never invent work.
 
-- **Standup** ("standup", "daily", "what did I do yesterday"): default period is the previous working day (Friday on a Monday), via `--since/--until`. Output: **Yesterday**, 3–6 short bullets, grouping related commits is allowed here. Then **Today** and **Blockers**, which are left for the user to fill in unless they told you. Keep it under ~120 words.
+- **Standup** ("standup", "daily"): default period is the previous working day (Friday on a Monday), via `--since/--until`. Output: **Yesterday**, 3–6 short bullets, grouping related commits is allowed here. Then **Today** and **Blockers**, which are left for the user to fill in unless they told you. Keep it under ~120 words.
 - **Weekly report** ("weekly", "this week"): `-p current-week` or `-p last-week`. Output: a 2–3 sentence overview, then bullets grouped under **Shipped**, **Fixed**, **In progress** (wip/draft/partial commits) and **Maintenance** (chore, ci, deps, docs), plus one line of key stats (commits, active days, lines changed when available).
 - **Release changelog** ("changelog", "release notes"): conventional-commit sections **Features**, **Fixes**, **Performance**, **Refactoring**, **Documentation**, **Other**. Use one bullet per user-visible change (merging duplicates is allowed here), with the commit hash in parentheses. Put **Breaking changes** first when a body contains `BREAKING CHANGE`.
 - **Recap and detailed work list** (the default, and what "CRA", "activity report", "invoice", "billing", "timesheet", "facture" ask for). The user usually pastes the first block into an activity report and the second into an invoice. Do not name the blocks after those documents: title them in the user's language, for example "Recap" and "Detailed work list" ("Récapitulatif" and "Liste détaillée du travail" in French). Make each block easy to copy on its own. Write both by default, and only one when the user asks for just the summary or just the list.
   1. **Recap**: for a non-developer reader, often pasted into a form field that cuts long text. Plain text, no headings and no tables: one opening line, then 4–6 lines with one theme each, then one line of totals (commits, active days, date range). Stay under ~600 characters. Describe themes and outcomes, not files, commits or numbers, and leave out internal chores (ci, deps, refactors, agent tooling). With several repositories, write one recap across all of them.
-  2. **Detailed work list**: every commit, internal chores included. Write one line per commit: `- [#42](<pr.url>) : <rewritten description> (DD/MM)`. When the commit has `issues`, add them before the date: `(ticket [#4994](<url>))`, or `(tickets …)` for several. For the earlier `(#N)` of a backport, write `(from [#7599](<url>))` instead. Use the commit link (`[a1b2c3d](<url>)`) when there is no `pr`, and say it is a direct commit with no pull request. Bare numbers stay unlinked when their `url` is `null`. Never merge two commits into one line, and check that the line count matches the commit count.
+  2. **Detailed work list**: every commit, internal chores included. Write one line per commit: `- [#42](<pr.url>) : <rewritten description> (DD/MM)`. When the commit has `issues`, add them before the date: `(ticket [#4994](<url>))`, or `(tickets …)` for several. For the earlier `(#N)` of a backport, write `(from [#7599](<url>))` instead. Use the commit link (`[a1b2c3d](<url>)`) when there is no `pr`, or its bare hash if unlinked, and say no pull request was identified. Bare numbers stay unlinked when their `url` is `null`. Never merge two commits into one line, and check that the line count matches the commit count.
   3. **Notes** after the list, kept short:
      - which number was kept as the pull request when a subject carries several (the last one);
      - which commits are not on a default branch yet (step 3);
