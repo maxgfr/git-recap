@@ -261,6 +261,8 @@ GIT_RECAP_USER="maxgfr"
 GIT_RECAP_FORMAT="text"
 ```
 
+Run again, it offers the current values: an empty answer keeps them, an answer changes that setting only, and the other lines of the file stay. Without any answer (`git-recap --init </dev/null`), an existing file is left as it is.
+
 `GIT_RECAP_USER` also takes a comma-separated list, such as `"maxgfr, Max Golfier, max@work.example"`. The first entry is the user, and commits by any of the others are theirs too, just as with a repeated `-u`.
 
 ## License

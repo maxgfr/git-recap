@@ -1186,9 +1186,32 @@ assert_eq "--init rejects a username with a double quote" "1" "$?"
 printf 'me\nmarkdown\n' | _init_run >/dev/null 2>&1
 assert_eq "--init saves valid answers" 'GIT_RECAP_USER="me"|GIT_RECAP_FORMAT="markdown"' \
     "$(grep -v '^#' "$reg_dir/inithome/.git-recaprc" | tr '\n' '|' | sed 's/|$//')"
+# An existing configuration is never lost: end of input leaves the file alone, an
+# empty answer keeps the current value, and an answer only changes its own line
+_init_config() { cat "$reg_dir/inithome/.git-recaprc"; }
+init_config=$(printf '%s\n' '# mine' 'GIT_RECAP_USER="me, Other Name"' 'GIT_RECAP_VOICE="we"' 'GIT_RECAP_FORMAT="markdown"')
+printf '%s\n' "$init_config" > "$reg_dir/inithome/.git-recaprc"
 _init_run </dev/null >/dev/null 2>&1
-assert_eq "--init at end of input keeps the defaults" 'GIT_RECAP_USER="recaptester"|GIT_RECAP_FORMAT="text"' \
+assert_eq "--init at end of input exits 0" "0" "$?"
+assert_eq "--init at end of input keeps the existing file" "$init_config" "$(_init_config)"
+PATH="$nogh_bin" HOME="$reg_dir/inithome" "$GIT_RECAP" --init </dev/null >/dev/null 2>&1
+assert_eq "--init at end of input keeps the existing file without gh" "$init_config" "$(_init_config)"
+err=$(printf '\n\n' | _init_run 2>&1)
+assert_eq "--init with empty answers keeps the existing values" "$init_config" "$(_init_config)"
+assert_contains "--init shows the current user" "$err" "GitHub username [me, Other Name]: "
+assert_contains "--init shows the current format" "$err" "[markdown]: "
+printf 'you\n' | _init_run >/dev/null 2>&1
+assert_eq "--init changes the setting that is answered only" "${init_config/me, Other Name/you}" "$(_init_config)"
+printf '\njson' | _init_run >/dev/null 2>&1
+assert_contains "--init reads a last answer without a newline" "$(_init_config)" 'GIT_RECAP_FORMAT="json"'
+printf 'GIT_RECAP_FORMAT="markdown"\n' > "$reg_dir/inithome/.git-recaprc"
+_init_run </dev/null >/dev/null 2>&1
+assert_eq "--init at end of input does not complete an existing file" 'GIT_RECAP_FORMAT="markdown"' "$(_init_config)"
+rm -f "$reg_dir/inithome/.git-recaprc"
+_init_run </dev/null >/dev/null 2>&1
+assert_eq "--init at end of input without a file saves the defaults" 'GIT_RECAP_USER="recaptester"|GIT_RECAP_FORMAT="text"' \
     "$(grep -v '^#' "$reg_dir/inithome/.git-recaprc" | tr '\n' '|' | sed 's/|$//')"
+rm -f "$reg_dir/inithome/.git-recaprc"
 err=$(PATH="$nogh_bin" HOME="$reg_dir/inithome" "$GIT_RECAP" --init </dev/null 2>&1)
 assert_contains "--init at end of input without a detectable user says why it stops" "$err" "Username is required"
 

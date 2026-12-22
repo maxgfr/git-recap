@@ -804,40 +804,57 @@ detect_local_repo_user() {
     [[ -n "$user" ]] && printf '%s\n' "$user"
 }
 
+# _config_text <user> <format> → the config file with these values, and every
+# other line of the current one (comments, unknown settings) as it is
+_config_text() {
+    local line has_user=false has_format=false
+    if [[ -f "$CONFIG_FILE" ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            case "$line" in
+                GIT_RECAP_USER=\"*\")   line="GIT_RECAP_USER=\"$1\"" has_user=true ;;
+                GIT_RECAP_FORMAT=\"*\") line="GIT_RECAP_FORMAT=\"$2\"" has_format=true ;;
+            esac
+            printf '%s\n' "$line"
+        done < "$CONFIG_FILE"
+    else
+        echo "# git-recap configuration"
+    fi
+    [[ "$has_user" == true ]]   || printf 'GIT_RECAP_USER="%s"\n' "$1"
+    [[ "$has_format" == true ]] || printf 'GIT_RECAP_FORMAT="%s"\n' "$2"
+}
+
+# config_init : asks for the settings and saves them. The current ones are the
+# default answers; without any answer (end of input) a config file is not touched.
 config_init() {
     info "Initializing git-recap configuration..."
 
-    local detected_user
-    detected_user=$(detect_github_user)
+    GIT_RECAP_USER="" GIT_RECAP_FORMAT=""
+    config_load
+    [[ ! -e "$CONFIG_FILE" ]] || info "$CONFIG_FILE exists: an empty answer keeps the value in brackets"
 
-    local user=""
-    if [[ -n "$detected_user" ]]; then
-        printf "GitHub username [%s]: " "$detected_user" >&2
-        read -r user || true  # end of input counts as an empty answer
-        [[ -z "$user" ]] && user="$detected_user"
-    else
-        printf "GitHub username: " >&2
-        read -r user || true
-        [[ -z "$user" ]] && die "Username is required"
+    local user="$GIT_RECAP_USER" format="${GIT_RECAP_FORMAT:-text}" answer=""
+    [[ -n "$user" ]] || user=$(detect_github_user)
+
+    printf 'GitHub username%s: ' "${user:+ [$user]}" >&2
+    if ! read -r answer && [[ -z "$answer" && -e "$CONFIG_FILE" ]]; then
+        info "No answer: $CONFIG_FILE is unchanged"
+        return 0
     fi
+    user="${answer:-$user}"
+    [[ -n "$user" ]] || die "Username is required"
     # The config file is parsed as KEY="value" lines
     [[ "$user" != *'"'* ]] || die "Invalid username: $user (it cannot contain a double quote)"
 
-    local default_format=""
-    printf "Default format (text/markdown/json) [text]: " >&2
-    read -r default_format || true
-    [[ -z "$default_format" ]] && default_format="text"
-    case "$default_format" in
+    answer=""
+    printf 'Default format (text/markdown/json) [%s]: ' "$format" >&2
+    read -r answer || true  # end of input counts as an empty answer
+    format="${answer:-$format}"
+    case "$format" in
         text|markdown|json) ;;
-        *) die "Invalid format: $default_format (expected: text, markdown, json)" ;;
+        *) die "Invalid format: $format (expected: text, markdown, json)" ;;
     esac
 
-    cat > "$CONFIG_FILE" <<EOF
-# git-recap configuration
-GIT_RECAP_USER="$user"
-GIT_RECAP_FORMAT="$default_format"
-EOF
-
+    _replace_file "$CONFIG_FILE" "$(_config_text "$user" "$format")" || die "Could not write $CONFIG_FILE"
     info "Configuration saved to $CONFIG_FILE"
 }
 
