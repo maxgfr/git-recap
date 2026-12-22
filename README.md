@@ -103,13 +103,15 @@ Options:
 
 For any other range, use `--since` and/or `--until` (inclusive dates), e.g. `--since 2026-01-05 --until 2026-01-16` for a sprint.
 
-Weeks run Monday to Sunday. Invalid periods and dates (`-p 2026-13`, `--since 2025-02-30`) are rejected before anything is fetched.
+Weeks run Monday to Sunday. Periods start and end at midnight in your time zone, for remote repositories too, and days are shown in that time zone. A commit belongs to the period of its commit date, the one a merge or a rebase updates, while the day shown is its author date: work written in November and rebased in December is in the December recap, dated November.
+
+Invalid periods and dates (`-p 2026-13`, `--since 2025-02-30`) are rejected before anything is fetched.
 
 ### Filtering
 
 Merge commits, bot authors (`*[bot]`, `*-bot`, such as `dependabot[bot]` or `semantic-release-bot`) and release commits (`chore(release): …`, bare version numbers) are skipped by default. The number of skipped commits is reported on stderr. Use `--all-commits` to keep them, and `--exclude-author "<name or glob>"` to leave specific people out of a team recap (a literal name such as `dependabot[bot]` works too).
 
-For local repositories, `-u` is matched against author names and emails as a plain substring; for GitHub repositories it is a GitHub login or email. For GitLab projects it is a commit author name or email; without `-u` or `GIT_RECAP_USER`, it is the commit email (or email, or name) of the token's user, and otherwise your global `git config user.email`. `--all-branches` reads local branches, remote-tracking branches, tags and HEAD (not the stash). For local repositories, `-b` also takes any revision or range git accepts (`main~10..main`, `HEAD^!`). For GitHub and GitLab repositories, `-b` is a branch, tag or commit SHA, and `--all-branches` reads branches only.
+For local repositories, `-u` is matched against author names and emails as a plain substring; without `-u` or `GIT_RECAP_USER`, your commits are those with exactly your git `user.name` or `user.email`. For GitHub repositories it is a GitHub login or email. For GitLab projects it is a commit author name or email; without `-u` or `GIT_RECAP_USER`, it is the commit email (or email, or name) of the token's user, and otherwise your global `git config user.email`. `--all-branches` reads local branches, remote-tracking branches, tags and HEAD (not the stash), and counts a commit that was rebased or cherry-picked onto another branch once. For local repositories, `-b` also takes any revision or range git accepts (`main~10..main`, `HEAD^!`). For GitHub and GitLab repositories, `-b` is a branch, tag or commit SHA, and `--all-branches` reads branches only.
 
 ### Team Mode
 
@@ -140,7 +142,7 @@ The recap starts with global stats over every repository (plus lines added and d
 
 Each repository is resolved and fetched on its own, with its own provider, branch and, without `-u`, its own detected user (shown in each section when they differ). `-u`, `-p`, `--since`/`--until`, `-m`, `--team`, `--all-branches`, `--exclude-author` and `--all-commits` apply to every repository. `-b` is for a single repository: with several, each one uses its default branch. A repository given twice is read once. A repository that fails (not found, authentication) stops the whole run with an error naming it: a partial recap is never printed. A repository without commits in the period keeps its row and section.
 
-A pull request reached through two of the repositories, such as a GitLab mirror and its GitHub project, is counted once: in the first repository given. Its commits in the later ones are skipped with a warning on stderr. The match is on the pull request link, so commits without one are always kept.
+A pull request reached through two of the repositories, such as a GitLab mirror and its GitHub project, is counted once: in the first repository given. Its commits in the later ones are skipped with a warning on stderr. The match is on the pull request link. The same commit found in two of them (two clones or worktrees, a clone and its remote, a fork) is also counted once.
 
 In JSON, the document has `repos_count`, `period`, `since`, `until`, `user` (when it is the same for every repository), global `stats` (and `contributors` in team mode), and `repos[]`: each element is exactly what `git-recap -f json <that repo>` prints.
 
@@ -246,7 +248,7 @@ With the skill, the agent inserts a Summary section and rewritten bullets into t
 
 When a local branch is behind its upstream as of the last fetch, a warning on stderr says by how many commits and which revision to pass with `-b` (for example `-b origin/main`): commits merged through pull requests since the last pull would otherwise be missing.
 
-A missing repository or branch, a rate limit, an authentication problem or a failing `git log` stops git-recap with a message on stderr and exit code 1. "No commits found" (exit 0) only means that the period really has no matching commits.
+A missing repository or branch, a rate limit, an authentication problem or a failing `git log` stops git-recap with a message on stderr and exit code 1. A shallow clone, or a GitHub user that does not exist, is reported on stderr. "No commits found" (exit 0) otherwise only means that the period really has no matching commits.
 
 ## Configuration
 

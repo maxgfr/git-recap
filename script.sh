@@ -48,6 +48,9 @@ ARG_PR_REPO=""     # GitHub repository whose pull requests "(#N)" references are
 # Resolved values
 USER_NAME=""
 USER_ALIASES=""   # Other identities of the user (names or emails), newline-separated
+USER_PUBLIC=""    # Name shown in the recap instead of USER_NAME, when that is a detected email
+USER_EMAIL=""     # Email of a detected local user: matched, never printed
+USER_DETECTED=false  # The local user comes from git config (exact match), not from -u
 REPO_FULL=""
 REPO_NAME=""
 REPO_MODE=""  # local or remote
@@ -120,6 +123,31 @@ _from_jdn() {
         $(( 100 * b + d - 4800 + m / 10 )) $(( m + 3 - 12 * (m / 10) )) $(( e - (153 * m + 2) / 5 + 1 ))
 }
 
+# _last_instant <until> → the last second of the period. Period ends are the
+# first instant after it (next month T00:00:00), but git and both APIs include
+# their "until" bound: a commit made at midnight would be in two periods.
+_last_instant() {
+    case "$1" in
+        *T00:00:00) printf '%sT23:59:59' "$(_from_jdn $(( $(_jdn "${1%T*}") - 1 )))" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+# _to_utc <YYYY-MM-DDTHH:MM:SS> → the same instant in UTC, "Z" included. The
+# APIs take UTC, while a period starts and ends at midnight for the user.
+_to_utc() {
+    local epoch sec
+    epoch=$(date -j -f '%Y-%m-%dT%H:%M:%S' "$1" +%s 2>/dev/null) \
+        || epoch=$(date -d "$1" +%s 2>/dev/null) || epoch=""
+    if [[ ! "$epoch" =~ ^[0-9]+$ ]]; then
+        printf '%sZ' "$1"
+        return 0
+    fi
+    sec=$(( epoch % 86400 ))
+    printf '%sT%02d:%02d:%02dZ' "$(_from_jdn $(( epoch / 86400 + 2440588 )))" \
+        $(( sec / 3600 )) $(( sec % 3600 / 60 )) $(( sec % 60 ))
+}
+
 # _is_valid_date <YYYY-MM-DD> : true for a real calendar date
 _is_valid_date() {
     [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 1
@@ -172,11 +200,17 @@ _gh_commit_jq() {
         def field($placeholder):
             gsub("[\\t\\r\\n]+"; " ") | sub("^ +"; "") | sub(" +$"; "")
             | if . == "" then $placeholder else . end;
+        # API timestamp → day in the user'"'"'s time zone, like the period bounds
+        def local_day: . as $t | try (
+            capture("^(?<d>[0-9-]{10}T[0-9:]{8})(\\.[0-9]+)?(Z|(?<s>[+-])(?<h>[0-9]{2}):?(?<m>[0-9]{2}))$")
+            | (.d + "Z" | fromdateiso8601)
+              - (if .s then (.s + "1" | tonumber) * ((.h | tonumber) * 3600 + (.m | tonumber) * 60) else 0 end)
+            | strflocaltime("%Y-%m-%d")) catch ($t | split("T")[0]);
         "'"$NO_SUBJECT"'" as $no_subject | "'"$NO_AUTHOR"'" as $no_author
         | .[] | select((.parents | length) < 2)
         | ([ .sha[0:7],
             (.commit.message | split("\n")[0] // "" | field($no_subject)),
-            (.commit.author.date | split("T")[0])'"$author"',
+            (.commit.author.date | local_day)'"$author"',
             (.commit.message | split("\n")[1:] | join("\n") | @json) ]
         | join("\t"))'"$ids"
 }
@@ -213,7 +247,8 @@ _collect_local_details() {
     # and a rename is "<adds> TAB <dels> TAB NUL <old> NUL <new> NUL".
     # The marker carries a random part so that no file name can pass for it.
     local marker="git-recap-commit-${RANDOM}${RANDOM}-$$"
-    git -C "$LOCAL_REPO_DIR" log "$@" --numstat -z --format="%x00${marker}%x00%h%x00%b" -- \
+    # -M and log.showRoot: the counts do not depend on the user's git config
+    git -C "$LOCAL_REPO_DIR" -c log.showRoot=true log "$@" -M --numstat -z --format="%x00${marker}%x00%h%x00%b" -- \
         | jq -R -s -c --arg marker "$marker" '
         def trim: sub("^\\s+"; "") | sub("\\s+$"; "");
         # One commit at a time (memory stays per commit); within a commit, one
@@ -504,7 +539,7 @@ Usage:
   git-recap -p last-year maxgfr/subtool                # Last year
   git-recap -p 2026-01 maxgfr/subtool                  # January 2026
   git-recap -p 2025 maxgfr/subtool                     # Full year 2025
-  git-recap -p 3 maxgfr/subtool                        # Last 3 months
+  git-recap -p 3 maxgfr/subtool                        # Current month and the 3 before
   git-recap -p all maxgfr/subtool                      # All commits ever
   git-recap --since 2026-01-05 --until 2026-01-16 .    # Custom date range (sprint)
 
@@ -680,15 +715,19 @@ detect_github_user() {
 
 # Prints the identity GitLab commits are filtered by (the API matches the
 # author name or email, not a login): the token owner's commit email, email or
-# name, else the global git email, else nothing
+# name, else the global git email, else nothing. A second line gives the name to
+# show in the recap: nobody chose to publish a detected email.
 detect_gitlab_user() {
     local user=""
     _gitlab_auth
     if [[ -s "$WORK_DIR/gitlab.auth" ]]; then
-        user=$(_gitlab_get user '[.commit_email, .email, .name] | map(select(. != null and . != "")) | .[0] // empty' \
+        user=$(_gitlab_get user '([.commit_email, .email, .name] | map(select(. != null and . != "")) | .[0] // empty), (.name // "")' \
             2>/dev/null) || user=""
     fi
-    [[ -n "$user" ]] || user=$(git config --global user.email 2>/dev/null || true)
+    if [[ -z "$user" ]]; then
+        user=$(git config --global user.email 2>/dev/null || true)
+        [[ -z "$user" ]] || user+=$'\n'$(git config --global user.name 2>/dev/null || true)
+    fi
     [[ -n "$user" ]] && printf '%s\n' "$user"
     return 0
 }
@@ -1154,6 +1193,9 @@ _user_identities() {
     [[ -z "$USER_ALIASES" ]] || printf '%s\n' "$USER_ALIASES"
 }
 
+# _shown_user → the user as named in the recap
+_shown_user() { printf '%s' "${USER_PUBLIC:-$USER_NAME}"; }
+
 # _user_label → the user, with how many other identities are searched
 _user_label() {
     local n=0
@@ -1168,9 +1210,49 @@ _commits_query() {
     query="${3:-sha}=$(_urlencode "$1")"
     [[ "$2" == "team" ]] || query+="&author=$(_urlencode "${4:-$USER_NAME}")"
     query+="&per_page=100"
-    [[ -n "$SINCE" ]] && query+="&since=${SINCE}Z"
-    [[ -n "$UNTIL" ]] && query+="&until=${UNTIL}Z"
+    [[ -n "$SINCE" ]] && query+="&since=$(_to_utc "$SINCE")"
+    [[ -n "$UNTIL" ]] && query+="&until=$(_to_utc "$(_last_instant "$UNTIL")")"
     printf '%s' "$query"
+}
+
+# _bre_escape <text> → basic regular expression matching that text only
+_bre_escape() { printf '%s' "$1" | sed 's/[][\.*^$]/\\&/g'; }
+
+# _warn_if_shallow : a shallow clone holds the newest commits only, and git
+# counts every file of its oldest one as added
+_warn_if_shallow() {
+    [[ "$(git -C "$LOCAL_REPO_DIR" rev-parse --is-shallow-repository 2>/dev/null)" == true ]] || return 0
+    warn "$REPO_NAME is a shallow clone: older commits are missing from the recap, and the line counts of its oldest commit are wrong (git fetch --unshallow)"
+}
+
+# _local_copies <git log args...> → hashes (%h) of the commits that are a copy
+# of a newer listed one, as a rebase or a cherry-pick leaves on another branch:
+# same author, author time and subject. Two such commits on one line of history
+# are different commits (a script can make several a second), so both are kept.
+_local_copies() {
+    local key hash prev_key="" kept="" k copy
+    git -C "$LOCAL_REPO_DIR" log "$@" --format='%h%x1f%at %ae %s' -- | awk -F'\037' '
+        { key = substr($0, length($1) + 2); n[key]++; order[NR] = $1; keys[NR] = key; if (!(key in id)) id[key] = NR }
+        END { for (i = 1; i <= NR; i++) if (n[keys[i]] > 1) printf "%d\t%d\t%s\n", id[keys[i]], i, order[i] }' \
+        | sort -n -k1,1 -k2,2 | while IFS=$'\t' read -r key _ hash; do
+            [[ "$key" == "$prev_key" ]] || kept=""
+            prev_key="$key" copy=false
+            for k in $kept; do
+                if ! git -C "$LOCAL_REPO_DIR" merge-base --is-ancestor "$hash" "$k" 2>/dev/null \
+                    && ! git -C "$LOCAL_REPO_DIR" merge-base --is-ancestor "$k" "$hash" 2>/dev/null; then
+                    copy=true
+                    break
+                fi
+            done
+            if [[ "$copy" == true ]]; then printf '%s\n' "$hash"; else kept+=" $hash"; fi
+        done
+}
+
+# _without_copies <hashes> : stdin = rows → the rows of the other commits
+_without_copies() {
+    HASHES="$1" awk -F'\t' '
+        BEGIN { n = split(ENVIRON["HASHES"], h, "\n"); for (i = 1; i <= n; i++) if (h[i] != "") skip[h[i]] = 1 }
+        !($1 in skip)'
 }
 
 _fetch_local() {
@@ -1187,22 +1269,43 @@ _fetch_local() {
         _local_ref_exists "$BRANCH" || return 0
         git_args+=("$BRANCH")
     fi
-    local row_format='%h%x1f%s%x1f%as%x1f%aN'
+    local row_format='%h%x1f%s%x1f%ad%x1f%aN'
     if [[ "$mode" != "team" ]]; then
-        row_format='%h%x1f%s%x1f%as'
-        # --fixed-strings: a name such as "dependabot[bot]" is not a regex
-        local who
-        while IFS= read -r who; do
-            [[ -n "$who" ]] && git_args+=(--author="$who")
-        done <<< "$(_user_identities)"
-        git_args+=(--fixed-strings)
+        row_format='%h%x1f%s%x1f%ad'
+        if [[ "$USER_DETECTED" == true ]]; then
+            # Nobody typed this name: "Max" must not collect the work of "Max
+            # Power". Git matches "Name <email>": anchor both ends.
+            git_args+=(--basic-regexp --author="^$(_bre_escape "$USER_NAME") <")
+            [[ -z "$USER_EMAIL" ]] || git_args+=(--author=" <$(_bre_escape "$USER_EMAIL")>")
+        else
+            # --fixed-strings: a name such as "dependabot[bot]" is not a regex
+            local who
+            while IFS= read -r who; do
+                [[ -n "$who" ]] && git_args+=(--author="$who")
+            done <<< "$(_user_identities)"
+            git_args+=(--fixed-strings)
+        fi
     fi
     git_args+=(--no-merges)
-    [[ -n "$SINCE" ]] && git_args+=(--since="$SINCE")
-    [[ -n "$UNTIL" ]] && git_args+=(--until="$UNTIL")
+    if [[ -n "$SINCE" ]]; then
+        # --since stops at the first older commit: one commit made with a wrong
+        # clock, or rebased with its old date, would hide everything below it.
+        # Git 2.37 has an option that reads the whole history instead.
+        local since_opt="--since"
+        git -C "$LOCAL_REPO_DIR" log -n 0 --since-as-filter="$SINCE" &>/dev/null && since_opt="--since-as-filter"
+        git_args+=("${since_opt}=$SINCE")
+    fi
+    [[ -n "$UNTIL" ]] && git_args+=(--until="$(_last_instant "$UNTIL")")
+    _warn_if_shallow
+    local copies=""
+    if [[ "$ARG_ALL_BRANCHES" == true ]]; then
+        copies=$(_local_copies "${git_args[@]}") || die "git log failed in $LOCAL_REPO_DIR"
+        [[ -z "$copies" ]] || info "Skipped $(printf '%s\n' "$copies" | wc -l | tr -d ' ') commit(s) that are rebased or cherry-picked copies of listed ones"
+    fi
+    # Days in the user's time zone, like the period bounds.
     # The trailing "--" keeps a branch named like a path from being ambiguous
-    git -C "$LOCAL_REPO_DIR" log "${git_args[@]}" --format="$row_format" -- | _tsv_rows \
-        || die "git log failed in $LOCAL_REPO_DIR"
+    git -C "$LOCAL_REPO_DIR" log "${git_args[@]}" --date=format-local:%Y-%m-%d --format="$row_format" -- | _tsv_rows \
+        | _without_copies "$copies" || die "git log failed in $LOCAL_REPO_DIR"
     _collect_local_details "${git_args[@]}"
     if _wants_identities "$mode"; then
         git -C "$LOCAL_REPO_DIR" log "${git_args[@]}" --format='%aN%x1f%aN%x1f%aE%x1f0' -- \
@@ -1385,20 +1488,34 @@ _fetch_remote() {
             done <<< "$branches"
         ) || exit 1
         [[ -z "$ids" ]] || raw=$(printf '%s\n' "$raw" | _split_identities)
-        # A commit reachable from several branches is listed once; newest day first
-        raw=$(printf '%s\n' "$raw" | awk '!seen[$0]++' | sort -s -t$'\t' -k3,3r)
+        # A commit reachable from several branches is listed once
+        raw=$(printf '%s\n' "$raw" | awk '!seen[$0]++')
     elif [[ -n "$BRANCH" ]]; then
         raw=$(_remote_ref_commits "$get" "$base" "$BRANCH" "$mode" "$ref_param" "$filter") || exit 1
         [[ -z "$ids" ]] || raw=$(printf '%s\n' "$raw" | _split_identities)
         if [[ "$mode" != "team" && -n "$USER_ALIASES" ]]; then
-            # Commits found under several identities are listed once; newest day first
-            raw=$(printf '%s\n' "$raw" | awk -F'\t' 'NF && !seen[$1]++' | sort -s -t$'\t' -k3,3r)
+            # Commits found under several identities are listed once
+            raw=$(printf '%s\n' "$raw" | awk -F'\t' 'NF && !seen[$1]++')
         fi
     else
         raw=""  # An empty GitLab project has no default branch
     fi
 
     printf '%s\n' "$raw" | _split_details "$fields"
+}
+
+# _warn_unknown_github_users : GitHub answers an empty list, not an error, for an
+# author it does not know. Says so when nothing was found.
+_warn_unknown_github_users() {
+    local who err
+    while IFS= read -r who; do
+        case "$who" in
+            ""|*@*) continue ;;
+            *[!A-Za-z0-9_-]*) warn "\"$who\" is not a GitHub login or email: GitHub finds no commits by name"; continue ;;
+        esac
+        err=$( (_github_get "users/$who" '.login') 2>&1 >/dev/null) || [[ "$err" != *"not found"* ]] \
+            || warn "GitHub has no user \"$who\": check -u"
+    done <<< "$(_user_identities)"
 }
 
 # fetch_commits [team] → filtered commit TSV (empty line when there is none)
@@ -1421,13 +1538,16 @@ fetch_commits() {
         commits=$(_fetch_remote "$mode" "$fields") || exit 1
     fi
 
-    commits=$(printf '%s\n' "$commits" | filter_noise "$fields")
+    # Newest day first: git and the APIs order by commit date, and the day shown
+    # is the author date, which a rebase leaves behind
+    commits=$(printf '%s\n' "$commits" | sort -s -t$'\t' -k3,3r | filter_noise "$fields")
 
     if [[ -z "$commits" ]]; then
         if [[ "$mode" == "team" ]]; then
             warn "No commits found on $REPO_FULL ($PERIOD_LABEL)"
         else
             warn "No commits found for $USER_NAME on $REPO_FULL ($PERIOD_LABEL)"
+            [[ "$REPO_MODE" == "local" || "$REPO_PROVIDER" == "gitlab" ]] || _warn_unknown_github_users
         fi
         echo ""
         return
@@ -1675,7 +1795,7 @@ format_json() {
         --arg period "$PERIOD_LABEL" \
         --arg since "$SINCE" \
         --arg until "$UNTIL" \
-        --arg user "$USER_NAME" \
+        --arg user "$(_shown_user)" \
         --argjson stats "$(_stats_json "$stats")" \
         "$_JQ_RECAP"'
         rows as $rows | details as $m
@@ -1978,7 +2098,9 @@ format_team_recap() {
 
 # format_empty_recap : what is printed when the period has no commits
 format_empty_recap() {
-    local title="Monthly Recap" for_user=" for ${USER_NAME}" for_user_md=" for **${USER_NAME}**"
+    local title="Monthly Recap" user for_user for_user_md
+    user=$(_shown_user)
+    for_user=" for ${user}" for_user_md=" for **${user}**"
     if [[ "$ARG_TEAM" == true ]]; then
         title="Team Recap" for_user="" for_user_md=""
     fi
@@ -1996,7 +2118,7 @@ format_empty_recap() {
                 --arg period "$PERIOD_LABEL" \
                 --arg since "$SINCE" \
                 --arg until "$UNTIL" \
-                --arg user "$USER_NAME" \
+                --arg user "$(_shown_user)" \
                 --arg team "$ARG_TEAM" \
                 --arg web_url "$REPO_WEB_URL" \
                 '{repo: $repo, repo_name: $repo_name}
@@ -2052,7 +2174,7 @@ _no_commits_line() {
 _mini_stats() {
     local rows="$1" total first_date last_date active_days line added deleted files
     if [[ -z "$rows" ]]; then
-        _no_commits_line "$3" "$4" "$USER_NAME"
+        _no_commits_line "$3" "$4" "$(_shown_user)"
         return 0
     fi
     IFS='|' read -r total first_date last_date _ _ active_days _ _ _ <<< "$(compute_stats "$rows")"
@@ -2157,7 +2279,7 @@ _multi_repo() {
     _change_stats "$REPO_COMMITS" > "$dir/change"
     provider="$REPO_PROVIDER"
     [[ "$REPO_MODE" == "local" ]] && provider="local"
-    printf '%s\037%s\037%s\037%s\037%s\n' "$REPO_FULL" "$provider" "$REPO_WEB_URL" "$USER_NAME" "$count" > "$dir/meta"
+    printf '%s\037%s\037%s\037%s\037%s\n' "$REPO_FULL" "$provider" "$REPO_WEB_URL" "$(_shown_user)" "$count" > "$dir/meta"
     case "$ARG_FORMAT" in
         markdown) _section_markdown "$dir" ;;
         text)     _section_text "$dir" ;;
@@ -2543,29 +2665,44 @@ _repo_key() {
     fi
 }
 
-# _drop_counted_prs <rows> : in a multi-repo recap, drops the commits whose
-# pull request link is already counted in an earlier repository (the same work
-# reached through a mirror, under other hashes), then records this
-# repository's links. Without a link, a commit is always kept.
-_drop_counted_prs() {
-    local seen="${MULTI_SEEN}.prs" row msg ref url kept="" dropped=0 new=""
+# _drop_counted <rows> : in a multi-repo recap, drops the commits already counted
+# in an earlier repository: the same commit (a clone, a worktree or a fork next
+# to its origin), or one whose pull request link was counted (the same work
+# reached through a mirror, under other hashes). Then records this repository's.
+_drop_counted() {
+    local seen="${MULTI_SEEN}.commits" prs copies
     [[ -f "$seen" ]] || : > "$seen"
-    while IFS= read -r row; do
-        [[ -n "$row" ]] || continue
-        msg=$(cut -f2 <<< "$row")
-        IFS=$'\t' read -r ref url <<< "$(_pr_ref "$msg")"
-        if [[ -n "$url" ]] && URL="$url" awk '$0 == ENVIRON["URL"] { found = 1 } END { exit !found }' "$seen"; then
-            dropped=$((dropped + 1))
-            continue
-        fi
-        [[ -z "$url" ]] || new+="$url"$'\n'
-        kept+="$row"$'\n'
-    done <<< "$1"
-    printf '%s' "$new" >> "$seen"
-    if [[ $dropped -gt 0 ]]; then
-        warn "Skipping $dropped commit(s) of $REPO_FULL whose pull request is already in the recap (a mirror)"
-    fi
-    printf '%s' "${kept%$'\n'}"
+    printf '%s\n' "$1" | SEEN="$seen" NEW="$WORK_DIR/counted" PR_URL="$REPO_PR_URL" MR_URL="$REPO_MR_URL" awk -F'\t' '
+        # Link of the last "(#N)" or "(!N)" of a subject (see _pr_ref)
+        function pr_link(subject,    ref, prefix) {
+            ref = ""
+            while (match(subject, /\([#!][0-9]+\)/)) {
+                ref = substr(subject, RSTART + 1, RLENGTH - 2)
+                subject = substr(subject, RSTART + RLENGTH)
+            }
+            prefix = substr(ref, 1, 1) == "#" ? ENVIRON["PR_URL"] : ENVIRON["MR_URL"]
+            return (ref == "" || prefix == "") ? "" : prefix substr(ref, 2)
+        }
+        BEGIN {
+            while ((getline line < ENVIRON["SEEN"]) > 0) seen[line] = 1
+            new = ENVIRON["NEW"]; printf "" > new
+        }
+        $0 == "" { next }
+        {
+            # Abbreviated hashes differ in length: the subject tells apart the
+            # rare commits whose first seven characters are equal
+            commit = "commit\t" substr($1, 1, 7) "\t" $2; pr = pr_link($2)
+            if (commit in seen) { copies++; next }
+            if (pr != "" && ("pr\t" pr) in seen) { prs++; next }
+            print commit > new
+            if (pr != "") print "pr\t" pr > new
+            print
+        }
+        END { printf "%d\t%d\n", copies, prs > (new ".dropped") }'
+    cat "$WORK_DIR/counted" >> "$seen"
+    IFS=$'\t' read -r copies prs < "$WORK_DIR/counted.dropped"
+    [[ "$copies" -eq 0 ]] || warn "Skipping $copies commit(s) of $REPO_FULL already in the recap (another copy of the repository)"
+    [[ "$prs" -eq 0 ]] || warn "Skipping $prs commit(s) of $REPO_FULL whose pull request is already in the recap (a mirror)"
 }
 
 # recap_repo : resolves, fetches and renders ARG_REPO into REPO_COMMITS and
@@ -2589,7 +2726,12 @@ recap_repo() {
             _set_user "$GIT_RECAP_USER" "$ARG_USER_ALIASES"
         elif _is_github_or_local "$ARG_REPO"; then
             USER_NAME=$(detect_local_repo_user || true)
-            [[ -z "$USER_NAME" ]] && USER_NAME=$(detect_github_user)
+            if [[ -n "$USER_NAME" ]]; then
+                USER_DETECTED=true
+                USER_EMAIL=$(git -C "$ARG_REPO" config user.email 2>/dev/null || true)
+            else
+                USER_NAME=$(detect_github_user)
+            fi
             [[ -n "$USER_NAME" ]] || die "Could not detect GitHub user. Use -u or run --init"
         fi
         # A GitLab user is detected below, once the GitLab host is known (an
@@ -2619,6 +2761,10 @@ recap_repo() {
 
     if [[ "$ARG_TEAM" == false && -z "$USER_NAME" ]]; then
         USER_NAME=$(detect_gitlab_user)
+        if [[ "$USER_NAME" == *$'\n'* ]]; then
+            USER_PUBLIC="${USER_NAME#*$'\n'}" USER_NAME="${USER_NAME%%$'\n'*}"
+        fi
+        [[ "$USER_NAME" != *@* || -n "$USER_PUBLIC" ]] || USER_PUBLIC="$NO_AUTHOR"
         [[ -n "$USER_NAME" ]] || die "Could not detect the GitLab user. Use -u (commit author name or email) or run --init"
         info "User: $(_user_label)"
     fi
@@ -2642,7 +2788,7 @@ recap_repo() {
         commits=$(fetch_commits) || exit 1
     fi
 
-    [[ -z "$MULTI_SEEN" || -z "$commits" ]] || commits=$(_drop_counted_prs "$commits")
+    [[ -z "$MULTI_SEEN" || -z "$commits" ]] || commits=$(_drop_counted "$commits")
 
     if [[ -z "$commits" ]]; then
         output=$(format_empty_recap) || exit 1

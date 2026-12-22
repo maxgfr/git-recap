@@ -9,7 +9,7 @@ set -uo pipefail
 # The tests build their own repositories and identities (GH_TOKEN is kept:
 # it is the CI credential for the live GitHub tests)
 unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL \
-    GIT_COMMITTER_DATE GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+    GIT_COMMITTER_DATE GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_GLOBAL
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${SCRIPT_DIR}/script.sh"
@@ -1013,7 +1013,7 @@ assert_eq "empty remote repository exits 0" "0" "$?"
 assert_contains "empty remote repository reports no commits" "$out" "No commits found"
 
 # Branch and author reach the API percent-encoded ("#" would cut the query short)
-GH_MOCK_LOG="$reg_dir/gh.log" _mock_run -b "feature/#123" -p 2025-03 -u "Jane Doe" mock/repo >/dev/null 2>&1
+TZ=UTC GH_MOCK_LOG="$reg_dir/gh.log" _mock_run -b "feature/#123" -p 2025-03 -u "Jane Doe" mock/repo >/dev/null 2>&1
 assert_contains "branch is percent-encoded in the query" "$(cat "$reg_dir/gh.log")" "sha=feature/%23123&"
 assert_contains "author is percent-encoded in the query" "$(cat "$reg_dir/gh.log")" "author=Jane%20Doe&"
 assert_contains "the rest of the query survives" "$(cat "$reg_dir/gh.log")" "since=2025-03-01T00:00:00Z"
@@ -1497,6 +1497,134 @@ else
 fi
 
 # ---------- Several repositories ----------
+
+echo ""
+echo "$(_bold "Periods, time zones and duplicates")"
+
+# _acc_commit <dir> <author date> <committer date> <subject> [author] [email]
+_acc_commit() {
+    GIT_AUTHOR_DATE="$2" GIT_COMMITTER_DATE="$3" git -C "$1" -c user.name="${5:-Recap Tester}" \
+        -c user.email="${6:-recap@example.invalid}" commit -q --allow-empty -m "$4"
+}
+# _acc_list <options...> → "date subject" of every commit, joined with "|"
+_acc_list() {
+    HOME="$reg_home" "$GIT_RECAP" -f json "$@" 2>"$reg_dir/acc.err" \
+        | jq -r '[(.commits // [])[] | "\(.date) \(.message)"] | join("|")'
+}
+
+# A commit made at midnight belongs to the month that starts, not to both
+_reg_init "$reg_dir/midnight"
+_acc_commit "$reg_dir/midnight" 2025-12-01T00:00:00 2025-12-01T00:00:00 "feat: midnight"
+assert_eq "midnight commit is not in the month that ends" "" "$(_acc_list -p 2025-11 "$reg_dir/midnight")"
+assert_eq "midnight commit is in the month that starts" "2025-12-01 feat: midnight" "$(_acc_list -p 2025-12 "$reg_dir/midnight")"
+
+# One commit with an old date (wrong clock, rebase that keeps dates) on top of
+# the history does not hide the commits below it (needs git 2.37)
+_reg_init "$reg_dir/skew"
+_acc_commit "$reg_dir/skew" 2025-11-10T12:00:00 2025-11-10T12:00:00 "feat: real"
+_acc_commit "$reg_dir/skew" 2020-01-01T12:00:00 2020-01-01T12:00:00 "fix: wrong clock"
+if git -C "$reg_dir/skew" log -n 0 --since-as-filter=2020-01-01 &>/dev/null; then
+    assert_eq "an old-dated commit does not end the search" "2025-11-10 feat: real" "$(_acc_list -p 2025-11 "$reg_dir/skew")"
+else
+    echo "  SKIP: git has no --since-as-filter"
+fi
+
+# Days are those of the reader, like the period bounds
+_reg_init "$reg_dir/zones"
+_acc_commit "$reg_dir/zones" 2025-12-01T00:30:00+0900 2025-12-01T00:30:00+0900 "feat: from tokyo"
+assert_eq "local: the day shown is in the period" "2025-11-30 feat: from tokyo" "$(TZ=Europe/Paris _acc_list -p 2025-11 "$reg_dir/zones")"
+cat > "$mock_dir/commits-zones.json" <<'FIXTURE'
+[{"sha": "e000001aaaa", "parents": [{"sha": "p0"}], "author": {"login": "recaptester"},
+  "commit": {"message": "feat: just after midnight", "author": {"name": "Recap Tester", "date": "2025-11-30T23:30:00Z"}}}]
+FIXTURE
+rm -f "$reg_dir/gh.log"
+out=$(TZ=Europe/Paris GH_MOCK_LOG="$reg_dir/gh.log" GH_MOCK_COMMITS="$mock_dir/commits-zones.json" \
+    _mock_run -f json -p 2025-12 -u recaptester mock/repo 2>/dev/null)
+assert_eq "remote: the day shown is the reader's" "2025-12-01" "$(echo "$out" | jq -r '.commits[0].date')"
+assert_contains "remote: the period starts at the reader's midnight" "$(cat "$reg_dir/gh.log")" "since=2025-11-30T23:00:00Z&until=2025-12-31T22:59:59Z"
+rm -f "$mock_dir/commits-zones.json"
+assert_eq "remote: a GitLab offset is converted too" "2025-03-02|2025-02-28" "$(printf '%s' \
+    '[{"id":"1111111a","parent_ids":[],"author_name":"A","authored_date":"2025-03-02T10:00:00.000+01:00","message":"x"},
+      {"id":"2222222b","parent_ids":[],"author_name":"A","authored_date":"2025-03-01T00:30:00.000+09:00","message":"y"}]' \
+    | TZ=UTC jq -r "$(_gl_commit_jq)" | cut -f3 | tr '\n' '|' | sed 's/|$//')"
+
+# Rebased commits keep their author date: one heading per day, newest first
+_reg_init "$reg_dir/order"
+_acc_commit "$reg_dir/order" 2025-11-10T12:00:00 2025-11-20T12:00:00 "one"
+_acc_commit "$reg_dir/order" 2025-11-12T12:00:00 2025-11-20T12:00:01 "two"
+_acc_commit "$reg_dir/order" 2025-11-10T13:00:00 2025-11-20T12:00:02 "three"
+assert_eq "each day has one heading, newest first" "  2025-11-12|  2025-11-10" \
+    "$(HOME="$reg_home" "$GIT_RECAP" -m commits -p 2025-11 "$reg_dir/order" 2>/dev/null | grep -E '^  2025-[0-9-]+$' | tr '\n' '|' | sed 's/|$//')"
+
+# --all-branches: a commit rebased or cherry-picked onto another branch counts
+# once; two commits of one branch in the same second are two commits
+_reg_init "$reg_dir/copies"
+_acc_commit "$reg_dir/copies" 2025-11-01T12:00:00 2025-11-01T12:00:00 "chore: base"
+git -C "$reg_dir/copies" checkout -q -b topic
+echo x > "$reg_dir/copies/x"; git -C "$reg_dir/copies" add x
+_acc_commit "$reg_dir/copies" 2025-11-02T12:00:00 2025-11-02T12:00:00 "feat: x"
+git -C "$reg_dir/copies" checkout -q main
+_acc_commit "$reg_dir/copies" 2025-11-03T12:00:00 2025-11-03T12:00:00 "fix: twin"
+_acc_commit "$reg_dir/copies" 2025-11-03T12:00:00 2025-11-03T12:00:00 "fix: twin"
+GIT_COMMITTER_DATE=2025-11-04T12:00:00 git -C "$reg_dir/copies" cherry-pick topic >/dev/null
+assert_eq "--all-branches counts a rebased commit once" "2025-11-03 fix: twin|2025-11-03 fix: twin|2025-11-02 feat: x|2025-11-01 chore: base" \
+    "$(_acc_list --all-branches -p 2025-11 "$reg_dir/copies")"
+assert_contains "--all-branches reports the copy" "$(cat "$reg_dir/acc.err")" "Skipped 1 commit(s) that are rebased or cherry-picked copies"
+assert_eq "--all-branches keeps the newer copy" "$(git -C "$reg_dir/copies" rev-parse --short main)" \
+    "$(HOME="$reg_home" "$GIT_RECAP" -f json --all-branches -p 2025-11 "$reg_dir/copies" 2>/dev/null | jq -r '.commits[] | select(.message == "feat: x") | .hash')"
+
+# Two copies of one repository in a multi-repo recap: each commit counts once
+git clone -q "$reg_dir/copies" "$reg_dir/copies2"
+out=$(HOME="$reg_home" "$GIT_RECAP" -f json -p 2025-11 -u "Recap Tester" "$reg_dir/copies" "$reg_dir/copies2" 2>"$reg_dir/acc.err")
+assert_eq "multi-repo counts a commit of two clones once" "4|4,0" \
+    "$(echo "$out" | jq -r '"\(.stats.total_commits)|\([.repos[].commits | length] | join(","))"')"
+assert_contains "multi-repo reports the commits of the second clone" "$(cat "$reg_dir/acc.err")" "Skipping 4 commit(s) of copies2 already in the recap"
+
+# The detected user is matched exactly: by name or email, never as a substring
+_reg_init "$reg_dir/max"
+git -C "$reg_dir/max" config user.name "Max [x]"
+git -C "$reg_dir/max" config user.email "max@example.invalid"
+_acc_commit "$reg_dir/max" 2025-11-02T12:00:00 2025-11-02T12:00:00 "feat: mine" "Max [x]" max@home.invalid
+_acc_commit "$reg_dir/max" 2025-11-03T12:00:00 2025-11-03T12:00:00 "feat: other name" "Maxime" max@example.invalid
+_acc_commit "$reg_dir/max" 2025-11-04T12:00:00 2025-11-04T12:00:00 "feat: not mine" "Max [x] Power" power@example.invalid
+_acc_commit "$reg_dir/max" 2025-11-05T12:00:00 2025-11-05T12:00:00 "feat: not mine either" "Climax" climax@example.invalid
+assert_eq "detected user: exact name or email" "2025-11-03 feat: other name|2025-11-02 feat: mine" "$(_acc_list -p 2025-11 "$reg_dir/max")"
+assert_eq "-u stays a substring" "3" "$(HOME="$reg_home" "$GIT_RECAP" -f json -p 2025-11 -u Max "$reg_dir/max" 2>/dev/null | jq '.commits | length')"
+
+# Line counts do not depend on the user's git config
+_reg_init "$reg_dir/renames"
+printf 'a\nb\nc\n' > "$reg_dir/renames/a"; git -C "$reg_dir/renames" add a
+_acc_commit "$reg_dir/renames" 2025-11-02T12:00:00 2025-11-02T12:00:00 "feat: add"
+git -C "$reg_dir/renames" mv a b
+_acc_commit "$reg_dir/renames" 2025-11-03T12:00:00 2025-11-03T12:00:00 "refactor: rename"
+for acc_config in diff.renames log.showRoot; do
+    git -C "$reg_dir/renames" config "$acc_config" false
+    assert_eq "line counts with $acc_config=false" "3|0" \
+        "$(HOME="$reg_home" "$GIT_RECAP" -f json -p 2025-11 "$reg_dir/renames" 2>/dev/null | jq -r '.stats | "\(.lines_added)|\(.lines_deleted)"')"
+    git -C "$reg_dir/renames" config --unset "$acc_config"
+done
+
+# A shallow clone is reported: "No commits found" would be a guess there
+git clone -q --depth 1 "file://$reg_dir/renames" "$reg_dir/shallow"
+err=$(HOME="$reg_home" "$GIT_RECAP" -p 2025-11 -u "Recap Tester" "$reg_dir/shallow" 2>&1 >/dev/null)
+assert_contains "a shallow clone is reported" "$err" "is a shallow clone"
+
+# A detected GitLab email filters the commits but is not printed in the recap
+for acc_format in text markdown json; do
+    out=$(GITLAB_TOKEN="gl-secret-123" PATH="$gl_bin" HOME="$reg_home" "$GIT_RECAP" -f "$acc_format" -p all "$gl_url" "$reg_dir/skew" 2>/dev/null)
+    assert_not_contains "detected GitLab email stays out of the recap ($acc_format)" "$out" "gl@example.org"
+    assert_contains "detected GitLab user is named instead ($acc_format)" "$out" "Gitlab Tester"
+done
+
+# GitHub answers an empty list for an author it does not know
+printf '[]\n' > "$mock_dir/commits-none.json"
+err=$(GH_MOCK_COMMITS="$mock_dir/commits-none.json" _mock_run -p all -u "Full Name" mock/repo 2>&1 >/dev/null)
+assert_contains "a full name on GitHub is reported" "$err" '"Full Name" is not a GitHub login or email'
+err=$(GH_MOCK_COMMITS="$mock_dir/commits-none.json" GH_MOCK_FAIL=404 GH_MOCK_FAIL_ON=users/ _mock_run -p all -u no-such-user mock/repo 2>&1 >/dev/null)
+assert_contains "an unknown GitHub login is reported" "$err" 'GitHub has no user "no-such-user"'
+err=$(GH_MOCK_COMMITS="$mock_dir/commits-none.json" _mock_run -p all -u recaptester mock/repo 2>&1 >/dev/null)
+assert_not_contains "a known GitHub login without commits is not" "$err" "GitHub has no user"
+rm -f "$mock_dir/commits-none.json"
 
 echo ""
 echo "$(_bold "Multi-repo")"
