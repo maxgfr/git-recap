@@ -1331,33 +1331,82 @@ _warn_if_shallow() {
     warn "$REPO_NAME is a shallow clone: older commits are missing from the recap, and the line counts of its oldest commit are wrong (git fetch --unshallow)"
 }
 
-# _local_copies <git log args...> → hashes (%h) of the commits that are a copy
-# of a newer listed one, as a rebase or a cherry-pick leaves on another branch:
-# same author, author time and subject. Two such commits on one line of history
-# are different commits (a script can make several a second), so both are kept.
+# _local_copies <git log args...> : writes to WORK_DIR/copies the hashes (%h) of
+# the commits that are a copy of a newer listed one, as a rebase or a
+# cherry-pick leaves on another branch: same author, author time and subject,
+# and the same changed lines (whatever is around them). Two such commits on one
+# line of history are different commits (a script can make several a second), so
+# both are kept. Diffs are only made for commits that share the first three.
 _local_copies() {
-    local key hash prev_key="" kept="" k copy
-    git -C "$LOCAL_REPO_DIR" log "$@" --format='%h%x1f%at %ae %s' -- | awk -F'\037' '
-        { key = substr($0, length($1) + 2); n[key]++; order[NR] = $1; keys[NR] = key; if (!(key in id)) id[key] = NR }
-        END { for (i = 1; i <= NR; i++) if (n[keys[i]] > 1) printf "%d\t%d\t%s\n", id[keys[i]], i, order[i] }' \
-        | sort -n -k1,1 -k2,2 | while IFS=$'\t' read -r key _ hash; do
-            [[ "$key" == "$prev_key" ]] || kept=""
-            prev_key="$key" copy=false
-            for k in $kept; do
-                if ! git -C "$LOCAL_REPO_DIR" merge-base --is-ancestor "$hash" "$k" 2>/dev/null \
-                    && ! git -C "$LOCAL_REPO_DIR" merge-base --is-ancestor "$k" "$hash" 2>/dev/null; then
-                    copy=true
-                    break
-                fi
-            done
-            if [[ "$copy" == true ]]; then printf '%s\n' "$hash"; else kept+=" $hash"; fi
-        done
+    local tmp="$WORK_DIR/copies"
+    : > "$tmp" || return 1
+    # Lines of "group TAB full hash TAB %h", newest first
+    git -C "$LOCAL_REPO_DIR" log "$@" --format='%H%x1f%h%x1f%at %ae %s' -- | awk -F'\037' '
+        { key = substr($0, length($1 $2) + 3); n[key]++; full[NR] = $1; short[NR] = $2; keys[NR] = key; if (!(key in id)) id[key] = NR }
+        END { for (i = 1; i <= NR; i++) if (n[keys[i]] > 1) print id[keys[i]] "\t" full[i] "\t" short[i] }' > "$tmp.same" || return 1
+    [[ -s "$tmp.same" ]] || return 0
+
+    # -U0: the lines around a change may differ on the other branch.
+    # --full-index: binary files are told apart by their blobs.
+    cut -f2 "$tmp.same" \
+        | git -C "$LOCAL_REPO_DIR" diff-tree --stdin --root -p -U0 --full-index --no-renames --no-ext-diff --no-textconv --no-color \
+        | git -C "$LOCAL_REPO_DIR" patch-id --stable > "$tmp.patches" || return 1
+    # The group gains the patch id ("-" for a commit that changes nothing)
+    awk -v OFS='\t' '
+        FILENAME == ARGV[1] { patch[$2] = $1; next }
+        { key = $1 " " (($2 in patch) ? patch[$2] : "-"); n[key]++; line[FNR] = $2 OFS $3; keys[FNR] = key }
+        END { for (i = 1; i <= FNR; i++) if (n[keys[i]] > 1) print line[i], keys[i] }' \
+        "$tmp.patches" "$tmp.same" > "$tmp.groups" || return 1
+    [[ -s "$tmp.groups" ]] || return 0
+
+    # One walk of the history answers "is one an ancestor of the other?" for
+    # every group: a git merge-base per pair takes minutes on a rewritten history
+    cut -f1 "$tmp.groups" | git -C "$LOCAL_REPO_DIR" rev-list --stdin --topo-order --reverse --parents > "$tmp.graph" || return 1
+    awk -F'\t' '
+        # Marks the members of group g that are ancestors of commit c. A commit
+        # is deeper than its ancestors: the walk stops at the depth of the oldest.
+        function mark(c, g, floor,    top, stack, k, p, parents) {
+            walk++; top = 1; stack[1] = c
+            while (top) {
+                c = stack[top--]
+                k = split(up[c], parents, " ")
+                while (k) {
+                    p = parents[k--]
+                    if (seen[p] == walk || depth[p] < floor) continue
+                    seen[p] = walk
+                    if (group[p] == g) related[walk, p] = 1
+                    stack[++top] = p
+                }
+            }
+            return walk
+        }
+        FILENAME == ARGV[1] { group[$1] = $3; count[$3]++; member[$3, count[$3]] = $1; short[$1] = $2; order[++groups] = $3; next }
+        {
+            k = split($0, field, " "); d = 0
+            for (i = 2; i <= k; i++) if (depth[field[i]] > d) d = depth[field[i]]
+            depth[field[1]] = d + 1; up[field[1]] = substr($0, length(field[1]) + 2)
+        }
+        END {
+            for (o = 1; o <= groups; o++) {
+                g = order[o]; if (g in done) continue; done[g] = 1
+                floor = 0
+                for (i = 1; i <= count[g]; i++) { d = depth[member[g, i]]; if (!floor || d < floor) floor = d }
+                kept = 0; split("", related)
+                for (i = 1; i <= count[g]; i++) w[i] = mark(member[g, i], g, floor)
+                for (i = 1; i <= count[g]; i++) {
+                    c = member[g, i]; copy = 0
+                    for (j = 1; j <= kept && !copy; j++)
+                        copy = !((w[i], member[g, keep[j]]) in related) && !((w[keep[j]], c) in related)
+                    if (copy) print short[c]; else keep[++kept] = i
+                }
+            }
+        }' "$tmp.groups" "$tmp.graph" > "$tmp"
 }
 
-# _without_copies <hashes> : stdin = rows → the rows of the other commits
+# _without_copies : stdin = rows → the rows of the commits that _local_copies did not list
 _without_copies() {
-    HASHES="$1" awk -F'\t' '
-        BEGIN { n = split(ENVIRON["HASHES"], h, "\n"); for (i = 1; i <= n; i++) if (h[i] != "") skip[h[i]] = 1 }
+    COPIES="$WORK_DIR/copies" awk -F'\t' '
+        BEGIN { while ((getline hash < ENVIRON["COPIES"]) > 0) skip[hash] = 1 }
         !($1 in skip)'
 }
 
@@ -1407,15 +1456,15 @@ _fetch_local() {
     fi
     [[ -n "$UNTIL" ]] && git_args+=(--until="$(_last_instant "$UNTIL")")
     _warn_if_shallow
-    local copies=""
+    : > "$WORK_DIR/copies"
     if [[ "$ARG_ALL_BRANCHES" == true ]]; then
-        copies=$(_local_copies "${git_args[@]}") || die "git log failed in $LOCAL_REPO_DIR"
-        [[ -z "$copies" ]] || info "Skipped $(printf '%s\n' "$copies" | wc -l | tr -d ' ') commit(s) that are rebased or cherry-picked copies of listed ones"
+        _local_copies "${git_args[@]}" || die "Could not compare the commits of the branches in $LOCAL_REPO_DIR"
+        [[ ! -s "$WORK_DIR/copies" ]] || info "Skipped $(wc -l < "$WORK_DIR/copies" | tr -d ' ') commit(s) that are rebased or cherry-picked copies of listed ones"
     fi
     # Days in the user's time zone, like the period bounds.
     # The trailing "--" keeps a branch named like a path from being ambiguous
     git -C "$LOCAL_REPO_DIR" log "${git_args[@]}" --date=format-local:%Y-%m-%d --format="$row_format" -- | _tsv_rows \
-        | _without_copies "$copies" || die "git log failed in $LOCAL_REPO_DIR"
+        | _without_copies || die "git log failed in $LOCAL_REPO_DIR"
     _collect_local_details "${git_args[@]}"
     if _wants_identities "$mode"; then
         git -C "$LOCAL_REPO_DIR" log "${git_args[@]}" --format='%aN%x1f%aN%x1f%aE%x1f0' -- \

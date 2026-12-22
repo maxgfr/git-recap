@@ -1822,6 +1822,49 @@ assert_contains "--all-branches reports the copy" "$(cat "$reg_dir/acc.err")" "S
 assert_eq "--all-branches keeps the newer copy" "$(git -C "$reg_dir/copies" rev-parse --short main)" \
     "$(HOME="$reg_home" "$GIT_RECAP" -f json --all-branches -p 2025-11 "$reg_dir/copies" 2>/dev/null | jq -r '.commits[] | select(.message == "feat: x") | .hash')"
 
+# ...while commits that only look alike are kept: same author, second and
+# subject on two branches, but another change
+_reg_init "$reg_dir/alike"
+seq 1 40 > "$reg_dir/alike/list"; printf 'x\000\001' > "$reg_dir/alike/bin"; git -C "$reg_dir/alike" add .
+_acc_commit "$reg_dir/alike" 2025-11-01T12:00:00 2025-11-01T12:00:00 "chore: base"
+# _alike <branch> <subject> <shell command changing files> : a branch from main with one commit
+_alike() {
+    git -C "$reg_dir/alike" checkout -q -b "$1" main
+    (cd "$reg_dir/alike" && eval "$3" && git add .)
+    _acc_commit "$reg_dir/alike" 2025-11-02T12:00:00 "2025-11-0$((RANDOM % 7 + 3))T12:00:00" "$2"
+}
+_alike file-a "feat: file" 'echo same > a'
+_alike file-b "feat: file" 'echo same > b'
+_alike line-a "fix: line" 'sed "s/^20$/twenty/" list > l && mv l list'
+_alike line-b "fix: line" 'sed "s/^20$/vingt/" list > l && mv l list'
+_alike bin-a "fix: binary" 'printf "y\\000\\001" > bin'
+_alike bin-b "fix: binary" 'printf "z\\000\\001" > bin'
+git -C "$reg_dir/alike" checkout -q main
+alike_all="2025-11-02 feat: file|2025-11-02 feat: file|2025-11-02 fix: binary|2025-11-02 fix: binary|2025-11-02 fix: line|2025-11-02 fix: line|2025-11-01 chore: base"
+_alike_list() { _acc_list --all-branches -p 2025-11 "$reg_dir/alike" | tr '|' '\n' | sort -r | sort -s -k1,1r -k2 | tr '\n' '|' | sed 's/|$//'; }
+assert_eq "--all-branches keeps commits that share author, second and subject only" "$alike_all" "$(_alike_list)"
+# The same change next to other lines, further down, is still a copy
+{ echo zero; sed 's/^19$/nineteen/' "$reg_dir/alike/list"; } > "$reg_dir/alike/l" && mv "$reg_dir/alike/l" "$reg_dir/alike/list"
+git -C "$reg_dir/alike" add list
+_acc_commit "$reg_dir/alike" 2025-11-03T12:00:00 2025-11-03T12:00:00 "fix: around"
+git -C "$reg_dir/alike" checkout -q -b rebased
+sed 's/^20$/twenty/' "$reg_dir/alike/list" > "$reg_dir/alike/l" && mv "$reg_dir/alike/l" "$reg_dir/alike/list"
+git -C "$reg_dir/alike" add list
+_acc_commit "$reg_dir/alike" 2025-11-02T12:00:00 2025-11-09T12:00:00 "fix: line"
+assert_eq "--all-branches counts a rebased commit once when the lines around it changed" "2025-11-03 fix: around|$alike_all" "$(_alike_list)"
+assert_contains "--all-branches reports that copy only" "$(cat "$reg_dir/acc.err")" "Skipped 1 commit(s) that are rebased"
+# Commits that change nothing: once per branch line, twice on the same line
+_reg_init "$reg_dir/empties"
+_acc_commit "$reg_dir/empties" 2025-11-01T12:00:00 2025-11-01T12:00:00 "chore: base"
+git -C "$reg_dir/empties" checkout -q -b topic
+_acc_commit "$reg_dir/empties" 2025-11-02T12:00:00 2025-11-02T12:00:00 "ci: run"
+git -C "$reg_dir/empties" checkout -q main
+_acc_commit "$reg_dir/empties" 2025-11-02T12:00:00 2025-11-03T12:00:00 "ci: run"
+_acc_commit "$reg_dir/empties" 2025-11-02T12:00:00 2025-11-03T12:00:01 "ci: run"
+git -C "$reg_dir/empties" merge -q --no-ff -m "Merge topic" topic -s ours 2>/dev/null
+assert_eq "--all-branches: an empty commit and its copies" "2025-11-02 ci: run|2025-11-02 ci: run|2025-11-01 chore: base" \
+    "$(_acc_list --all-branches -p 2025-11 "$reg_dir/empties")"
+
 # Two copies of one repository in a multi-repo recap: each commit counts once
 git clone -q "$reg_dir/copies" "$reg_dir/copies2"
 out=$(HOME="$reg_home" "$GIT_RECAP" -f json -p 2025-11 -u "Recap Tester" "$reg_dir/copies" "$reg_dir/copies2" 2>"$reg_dir/acc.err")
