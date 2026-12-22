@@ -1643,6 +1643,53 @@ assert_eq "config GIT_RECAP_USER takes a comma list" "2" "$(HOME="$reg_dir/idhom
 assert_eq "JSON user is the first identity" "Recap Tester" \
     "$(HOME="$reg_dir/idhome" "$GIT_RECAP" -f json -p all "$reg_dir/idrepo" 2>/dev/null | jq -r '.user')"
 
+# A comma inside a name: -u is one identity, and quotes keep a name of the
+# config list in one piece
+_reg_init "$reg_dir/commarepo"
+_reg_commit "$reg_dir/commarepo" 2025-01-10 "Doe, Jane" "feat: by doe"
+_reg_commit "$reg_dir/commarepo" 2025-01-11 "Jane Smith" "feat: by smith"
+_reg_commit "$reg_dir/commarepo" 2025-01-12 "Recap Tester" "feat: by tester"
+_reg_commit "$reg_dir/commarepo" 2025-01-13 "O'Brien, Pat" "feat: by pat"
+_comma_list() {
+    HOME="$reg_dir/idhome" "$GIT_RECAP" -f json -p all "$@" "$reg_dir/commarepo" 2>/dev/null | jq -r '[.commits[]?.message[9:]] | sort | join(",")'
+}
+_comma_config() { printf 'GIT_RECAP_USER="%s"\n' "$1" > "$reg_dir/idhome/.git-recaprc"; _comma_list; }
+assert_eq "-u keeps a name with a comma in one piece" "doe" "$(_comma_list -u "Doe, Jane")"
+assert_eq "-u with a comma can be repeated" "doe,tester" "$(_comma_list -u "Doe, Jane" -u "Recap Tester")"
+assert_eq "config: single quotes keep the comma of a name" "doe,tester" "$(_comma_config "Recap Tester, 'Doe, Jane'")"
+assert_eq "config: double quotes keep the comma of a name" "doe,tester" "$(_comma_config '"Doe, Jane" , Recap Tester')"
+assert_eq "config: a quoted name may hold a quote" "doe,pat" "$(_comma_config "'O'Brien, Pat','Doe, Jane'")"
+assert_eq "config: a quote inside a plain name is part of it" "smith,tester" "$(_comma_config "No'One, Jane Smith, Recap Tester")"
+assert_eq "config: a plain comma separates" "doe,smith" "$(_comma_config "Doe, Jane Smith")"
+err=$(HOME="$reg_home" "$GIT_RECAP" -p all -u " " "$reg_dir/commarepo" 2>&1)
+assert_eq "a blank -u is not everybody" "1" "$?"
+assert_contains "a blank -u is reported" "$err" "The user given by -u or GIT_RECAP_USER is empty"
+
+# Without -u, the user is who git config names, never the author of the last commit
+_detect_list() {
+    HOME="$reg_home" PATH="$1" "$GIT_RECAP" -f json -p all "$reg_dir/detect" 2>"$reg_dir/detect.err" \
+        | jq -r '"\(.user): " + ([.commits[]?.message] | sort | join(","))'
+}
+git init -q -b main "$reg_dir/detect"
+for detect_row in "mine 2025-01-10 Recap Tester recap@example.invalid" "other 2025-01-11 Jane Doe jane@example.invalid" \
+    "near 2025-01-12 Not Me notrecap@example.invalid"; do
+    IFS=' ' read -r subject day first last email <<< "$detect_row"
+    GIT_AUTHOR_DATE="${day}T12:00:00" GIT_COMMITTER_DATE="${day}T12:00:00" git -C "$reg_dir/detect" \
+        -c user.name="$first $last" -c user.email="$email" -c commit.gpgsign=false commit -q --allow-empty -m "$subject"
+done
+git -C "$reg_dir/detect" config user.email "recap@example.invalid"
+assert_eq "only user.email set: its commits, under their name" "Recap Tester: mine" "$(_detect_list "$PATH")"
+git -C "$reg_dir/detect" config user.email "nobody@example.invalid"
+assert_eq "only user.email set, without commits: nobody else's" "(unknown): " "$(_detect_list "$PATH")"
+assert_not_contains "only user.email set: the email is not printed in the recap" \
+    "$(HOME="$reg_home" "$GIT_RECAP" -p all "$reg_dir/detect" 2>/dev/null)" "nobody@example.invalid"
+git -C "$reg_dir/detect" config --unset user.email
+git -C "$reg_dir/detect" config user.name "Jane Doe"
+assert_eq "only user.name set: its commits" "Jane Doe: other" "$(_detect_list "$PATH")"
+git -C "$reg_dir/detect" config --unset user.name
+assert_eq "no identity in git config: nothing is guessed" "" "$(_detect_list "$nogh_bin")"
+assert_contains "no identity in git config is reported" "$(cat "$reg_dir/detect.err")" "Could not detect GitHub user"
+
 # Multi-repo: a pull request already counted through a mirror is not counted again
 _reg_init "$reg_dir/mirror-a"
 _reg_commit "$reg_dir/mirror-a" 2025-01-10 "Recap Tester" "feat: shared work (#5)"

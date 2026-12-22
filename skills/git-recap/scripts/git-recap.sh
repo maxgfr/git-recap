@@ -751,8 +751,8 @@ config_load() {
         while IFS= read -r _line || [[ -n "$_line" ]]; do
             _line_num=$((_line_num + 1))
             [[ -z "$_line" || "$_line" =~ ^[[:space:]]*# ]] && continue
-            if [[ "$_line" =~ ^GIT_RECAP_USER=\"([^\"]*)\"$ ]]; then
-                # "login, other name, email": the user, then their other identities
+            if [[ "$_line" =~ ^GIT_RECAP_USER=\"(.*)\"$ ]]; then
+                # "login, 'Name, First', email": the user, then their other identities
                 GIT_RECAP_USER="${BASH_REMATCH[1]}"
             elif [[ "$_line" =~ ^GIT_RECAP_FORMAT=\"([^\"]*)\"$ ]]; then
                 GIT_RECAP_FORMAT="${BASH_REMATCH[1]}"
@@ -794,14 +794,22 @@ detect_gitlab_user() {
     return 0
 }
 
+# detect_local_repo_user : USER_NAME and USER_EMAIL from the git config of the
+# local repo; fails when it sets neither. The author of the last commit is not
+# asked: that is often somebody else. With an email only, USER_NAME stays empty
+# and USER_PUBLIC is the name that email last committed under.
 detect_local_repo_user() {
     [[ -d "$ARG_REPO" ]] || return 1
     git -C "$ARG_REPO" rev-parse --is-inside-work-tree &>/dev/null || return 1
 
-    local user
-    user=$(git -C "$ARG_REPO" config user.name 2>/dev/null || true)
-    [[ -z "$user" ]] && user=$(git -C "$ARG_REPO" log -1 --no-show-signature --format='%an' 2>/dev/null || true)
-    [[ -n "$user" ]] && printf '%s\n' "$user"
+    USER_NAME=$(git -C "$ARG_REPO" config user.name 2>/dev/null || true)
+    USER_EMAIL=$(git -C "$ARG_REPO" config user.email 2>/dev/null || true)
+    [[ -n "$USER_NAME$USER_EMAIL" ]] || return 1
+    if [[ -z "$USER_NAME" ]]; then
+        USER_PUBLIC=$(git -C "$ARG_REPO" log -1 --branches --remotes HEAD --no-show-signature --basic-regexp \
+            --author=" <$(_bre_escape "$USER_EMAIL")>" --format='%aN' -- 2>/dev/null || true)
+        USER_PUBLIC="${USER_PUBLIC:-$NO_AUTHOR}"
+    fi
 }
 
 # _config_text <user> <format> → the config file with these values, and every
@@ -1252,28 +1260,37 @@ _urlencode() {
     printf '%s' "$out"
 }
 
-# _commits_query <branch> <mode> [ref parameter] → query string for the commits
-# endpoint (the branch goes in sha= for GitHub, ref_name= for GitLab)
-# _split_identity_list <comma-separated list> → one trimmed identity per line
+# _split_identity_list <comma-separated list> → one trimmed identity per line.
+# An item in single or double quotes keeps its commas ('Doe, Jane'). The closing
+# quote is the one before a comma or the end: 'O'Brien, Pat' is one item, and
+# the quote of an unquoted O'Brien an ordinary character.
 _split_identity_list() {
-    local item
-    while IFS= read -r item; do
+    local rest="$1" item
+    local re_single="^'(([^']|'[^',[:space:]])+)'[[:space:]]*(,(.*))?\$"
+    local re_double='^"(([^"]|"[^",[:space:]])+)"[[:space:]]*(,(.*))?$'
+    while [[ -n "$rest" ]]; do
+        rest="${rest#"${rest%%[![:space:]]*}"}"
+        if [[ "$rest" =~ $re_single || "$rest" =~ $re_double ]]; then
+            item="${BASH_REMATCH[1]}" rest="${BASH_REMATCH[4]}"
+        else
+            item="${rest%%,*}"
+            if [[ "$rest" == *,* ]]; then rest="${rest#*,}"; else rest=""; fi
+        fi
         item="${item#"${item%%[![:space:]]*}"}" item="${item%"${item##*[![:space:]]}"}"
         [[ -z "$item" ]] || printf '%s\n' "$item"
-    done <<< "${1//,/$'\n'}"
+    done
 }
 
-# _set_user <value> <aliases> : USER_NAME and USER_ALIASES from a -u value (or
-# the first of a comma-separated config list) and extra identities
+# _set_user <identities> : USER_NAME, then USER_ALIASES, from one identity per line
 _set_user() {
     local list
-    list=$(_split_identity_list "$1")
+    # Without surrounding spaces, blank lines or repeats
+    list=$(printf '%s\n' "$1" | awk '{ gsub(/^[ \t]+|[ \t]+$/, "") } $0 != "" && !seen[$0]++')
     USER_NAME="${list%%$'\n'*}"
+    # Without a name, a local recap would take the commits of everybody
+    [[ -n "$USER_NAME" ]] || die "The user given by -u or GIT_RECAP_USER is empty"
     USER_ALIASES=""
-    [[ "$list" == *$'\n'* ]] && USER_ALIASES="${list#*$'\n'}"$'\n'
-    USER_ALIASES+="$2"
-    # One per line, without the user or repeats
-    USER_ALIASES=$(printf '%s\n' "$USER_ALIASES" | awk -v u="$USER_NAME" 'NF && $0 != u && !seen[$0]++')
+    if [[ "$list" == *$'\n'* ]]; then USER_ALIASES="${list#*$'\n'}"; fi
 }
 
 # _user_identities → the user, then their other identities, one per line
@@ -1367,7 +1384,8 @@ _fetch_local() {
         if [[ "$USER_DETECTED" == true ]]; then
             # Nobody typed this name: "Max" must not collect the work of "Max
             # Power". Git matches "Name <email>": anchor both ends.
-            git_args+=(--basic-regexp --author="^$(_bre_escape "$USER_NAME") <")
+            git_args+=(--basic-regexp)
+            [[ "$USER_NAME" == "$USER_EMAIL" ]] || git_args+=(--author="^$(_bre_escape "$USER_NAME") <")
             [[ -z "$USER_EMAIL" ]] || git_args+=(--author=" <$(_bre_escape "$USER_EMAIL")>")
         else
             # --fixed-strings: a name such as "dependabot[bot]" is not a regex
@@ -2909,21 +2927,22 @@ recap_repo() {
         # In team mode the user only serves to complete a bare repo name:
         # resolve_repo looks it up on GitHub if it turns out to be needed
         if [[ -n "$ARG_USER" ]]; then
-            _set_user "$ARG_USER" ""
+            _set_user "$ARG_USER"
         elif [[ -n "${GIT_RECAP_USER:-}" ]]; then
-            _set_user "$GIT_RECAP_USER" ""
+            _set_user "$(_split_identity_list "$GIT_RECAP_USER")"
         fi
         info "Team mode: all contributors"
     else
         if [[ -n "$ARG_USER" ]]; then
-            _set_user "$ARG_USER" "$ARG_USER_ALIASES"
+            # Each -u is one identity: a comma belongs to the name ("Doe, Jane")
+            _set_user "$ARG_USER"$'\n'"$ARG_USER_ALIASES"
         elif [[ -n "${GIT_RECAP_USER:-}" ]]; then
-            _set_user "$GIT_RECAP_USER" "$ARG_USER_ALIASES"
+            _set_user "$(_split_identity_list "$GIT_RECAP_USER")"
         elif _is_github_or_local "$ARG_REPO"; then
-            USER_NAME=$(detect_local_repo_user || true)
-            if [[ -n "$USER_NAME" ]]; then
+            if detect_local_repo_user; then
                 USER_DETECTED=true
-                USER_EMAIL=$(git -C "$ARG_REPO" config user.email 2>/dev/null || true)
+                # The email stands for a missing name (see _shown_user)
+                USER_NAME="${USER_NAME:-$USER_EMAIL}"
             else
                 USER_NAME=$(detect_github_user)
             fi

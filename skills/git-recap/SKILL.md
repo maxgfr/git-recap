@@ -31,7 +31,7 @@ In the same Bash or zsh process run `"${cli[@]}"` wherever this skill says `git-
 | Period (default `current-month`) | `-p current-month\|last-month\|current-week\|last-week\|current-year\|last-year\|all\|<N months>\|YYYY-MM\|YYYY` |
 | Custom range (sprint, billing period, "since Monday"...) | `--since YYYY-MM-DD [--until YYYY-MM-DD]` (inclusive; not combined with `-p`) |
 | Specific author | `-u <user>` (auto-detected otherwise; a commit author name or email for GitLab) |
-| The user's other identities (work email, another name) | repeat `-u`: `-u login -u "Full Name" -u work@example.org`. `GIT_RECAP_USER="login, Full Name, work@example.org"` in `~/.git-recaprc` does the same for every run |
+| The user's other identities (work email, another name) | repeat `-u`: `-u login -u "Full Name" -u work@example.org`. `GIT_RECAP_USER="login, Full Name, work@example.org"` in `~/.git-recaprc` does the same for every run. A name with a comma is one `-u` (`-u "Doe, Jane"`), and goes in single quotes in that list |
 | Whole team, grouped by author | `--team` |
 | Leave someone out of a team recap | `--exclude-author <glob>` (repeatable, case-insensitive) |
 | Branch / all branches | `-b <branch>` / `--all-branches` |

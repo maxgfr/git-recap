@@ -113,7 +113,7 @@ Invalid periods and dates (`-p 2026-13`, `--since 2025-02-30`) are rejected befo
 
 Merge commits, bot authors (`*[bot]`, `*-bot`, such as `dependabot[bot]` or `semantic-release-bot`) and release commits (`chore(release): …`, bare version numbers) are skipped by default. The number of skipped commits is reported on stderr. Use `--all-commits` to keep them, and `--exclude-author "<name or glob>"` to leave specific people out of a team recap (a literal name such as `dependabot[bot]` works too).
 
-For local repositories, `-u` is matched against author names and emails as a plain substring; without `-u` or `GIT_RECAP_USER`, your commits are those with exactly your git `user.name` or `user.email`. For GitHub repositories it is a GitHub login or email. For GitLab projects it is a commit author name or email; without `-u` or `GIT_RECAP_USER`, it is the commit email (or email, or name) of the token's user, and otherwise your global `git config user.email`. `--all-branches` reads local branches, remote-tracking branches, tags and HEAD (not the stash), and counts a commit that was rebased or cherry-picked onto another branch once. For local repositories, `-b` also takes any revision or range git accepts (`main~10..main`, `HEAD^!`). For GitHub and GitLab repositories, `-b` is a branch, tag or commit SHA, and `--all-branches` reads branches only.
+For local repositories, `-u` is matched against author names and emails as a plain substring; without `-u` or `GIT_RECAP_USER`, your commits are those with exactly your git `user.name` or `user.email` (only the one that is set, when the other is missing). The author of the last commit is never taken for you: without either, git-recap asks `gh`, or stops. For GitHub repositories it is a GitHub login or email. For GitLab projects it is a commit author name or email; without `-u` or `GIT_RECAP_USER`, it is the commit email (or email, or name) of the token's user, and otherwise your global `git config user.email`. `--all-branches` reads local branches, remote-tracking branches, tags and HEAD (not the stash), and counts a commit that was rebased or cherry-picked onto another branch once. For local repositories, `-b` also takes any revision or range git accepts (`main~10..main`, `HEAD^!`). For GitHub and GitLab repositories, `-b` is a branch, tag or commit SHA, and `--all-branches` reads branches only.
 
 ### Team Mode
 
@@ -263,7 +263,7 @@ GIT_RECAP_FORMAT="text"
 
 Run again, it offers the current values: an empty answer keeps them, an answer changes that setting only, and the other lines of the file stay. Without any answer (`git-recap --init </dev/null`), an existing file is left as it is.
 
-`GIT_RECAP_USER` also takes a comma-separated list, such as `"maxgfr, Max Golfier, max@work.example"`. The first entry is the user, and commits by any of the others are theirs too, just as with a repeated `-u`.
+`GIT_RECAP_USER` also takes a comma-separated list, such as `"maxgfr, Max Golfier, max@work.example"`. The first entry is the user, and commits by any of the others are theirs too, just as with a repeated `-u`. A name that holds a comma goes in quotes: `"maxgfr, 'Doe, Jane', max@work.example"`. On the command line, each `-u` is one identity and its commas belong to the name (`-u "Doe, Jane" -u max@work.example`).
 
 ## License
 
