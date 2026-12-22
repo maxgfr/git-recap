@@ -1138,11 +1138,12 @@ resolve_repo() {
 # for commits of the local repo (a ref, main~3, a..b, HEAD^!, :/text)
 _local_ref_exists() {
     # rev-parse resolves every form (and fails on unknown names); each object
-    # it names must then be a commit: rev-list would silently skip a tree or a blob
+    # it names must then be a commit: rev-list would silently skip a tree or a
+    # blob. "^{}" is what an annotated tag points to, and any other object itself.
     local ids types
     ids=$(git -C "$LOCAL_REPO_DIR" rev-parse --revs-only "$1" -- 2>/dev/null) || return 1
     [[ -n "$ids" ]] || return 1
-    types=$(printf '%s\n' "${ids//^/}" \
+    types=$(printf '%s\n' "${ids//^/}" | sed 's/$/^{}/' \
         | git -C "$LOCAL_REPO_DIR" cat-file --batch-check='%(objecttype)' 2>/dev/null) || return 1
     [[ "$(printf '%s\n' "$types" | sort -u)" == "commit" ]]
 }

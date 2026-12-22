@@ -970,6 +970,20 @@ assert_contains "-b :/text finds the commit by message" "$out" "feat: tracked fi
 out=$(HOME="$reg_home" "$GIT_RECAP" -b ':/tracked file..main' -p all -m commits -u "Recap Tester" "$reg_dir/stash" 2>/dev/null)
 assert_contains "-b :/text..main is a range" "$out" "feat: second on main"
 
+# An annotated tag is a revision like another, alone or in a range, and a tag of
+# a tag too; a tag of a tree is not
+git -C "$reg_dir/stash" -c tag.gpgsign=false tag -a v1 -m "version 1" main~1
+git -C "$reg_dir/stash" -c tag.gpgsign=false tag -a v1-again -m "version 1 again" v1 2>/dev/null
+git -C "$reg_dir/stash" -c tag.gpgsign=false tag -a tree -m "a tree" 'main^{tree}'
+_tag_list() { HOME="$reg_home" "$GIT_RECAP" -b "$1" -p all --team -f json "$reg_dir/stash" 2>/dev/null | jq -r '[.contributors[].commits[].message] | join(",")'; }
+assert_eq "-b with an annotated tag" "feat: tracked file" "$(_tag_list v1)"
+assert_eq "-b with a tag of a tag" "feat: tracked file" "$(_tag_list v1-again)"
+assert_eq "-b with a range from an annotated tag" "feat: second on main" "$(_tag_list v1..main)"
+assert_eq "-b with a tag of a tree is rejected" "" "$(_tag_list tree)"
+assert_exit "-b with a tag of a tree exits 1" 1 env HOME="$reg_home" "$GIT_RECAP" -b tree -p all --team "$reg_dir/stash"
+assert_eq "--all-branches reads annotated tags" "feat: second on main,feat: tracked file" \
+    "$(HOME="$reg_home" "$GIT_RECAP" --all-branches -p all --team -f json "$reg_dir/stash" 2>/dev/null | jq -r '[.contributors[].commits[].message] | sort | unique | map(select(. != "feat: detached work")) | join(",")')"
+
 # File names with control characters, leading newlines or tabs are kept as they are
 _reg_init "$reg_dir/ctrl"
 {
