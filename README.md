@@ -49,6 +49,8 @@ Without `gh`, remote repositories are read through `curl` and the public GitHub 
 
 GitLab projects (gitlab.com or a self-hosted instance) are read through the GitLab REST API with `curl`: any `https://<host>/<group>/.../<project>` or `git@<host>:<group>/.../<project>.git` URL whose host is not github.com is assumed to be GitLab, nested groups and browser URLs (`/-/tree/main`) included. Well-known other forges (bitbucket.org, codeberg.org, gitea.com, Azure DevOps, sourceforge.net) are not supported remotely: clone the repository and pass its local path (its commits then have no links). Public projects need no token. For private projects, set `GITLAB_TOKEN` (or `GL_TOKEN`) to a token with the `read_api` scope. If neither is set and `glab` is installed, the token `glab` stores for that host is reused (`glab auth login --hostname <host>`). The token is sent in a header and never appears on a command line.
 
+A token only goes to the host it is for, never to another one that a next page or a redirect points to (those are read without it). `GITLAB_TOKEN` is for the host in `GITLAB_HOST` (or `GL_HOST`) when that is set, as with `glab`, and otherwise for the GitLab host of the repositories given. When they are on several GitLab hosts, set `GITLAB_HOST` or log in to each host with `glab`: without that the token is sent to none of them, with a warning.
+
 ## Usage
 
 ```

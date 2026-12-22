@@ -1373,28 +1373,65 @@ _github_get() {
     [[ -z "$out" ]] || printf '%s\n' "$out"
 }
 
-# _curl_pages <url> <filter> <API name> <die function> [curl args...] → filtered
-# output of every page of a curl GET, following Link rel="next". A failure goes
-# to <die function> as "<message> (HTTP nnn)"; HTTP 409 (an empty GitHub
+# _https_host <url> → its host[:port], lowercased and without the default port;
+# fails on anything but a plain https URL (credentials in it included)
+_https_host() {
+    local host
+    [[ "$1" == https://* && "$1" != *[\\[:space:][:cntrl:]]* ]] || return 1
+    host="${1#https://}" host="${host%%[/?#]*}"
+    [[ -n "$host" && "$host" != *@* ]] || return 1
+    host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]') || return 1
+    printf '%s' "${host%:443}"
+}
+
+# _linked_url <url> <API host> → the URL to request for a page link or a
+# redirect of the API; fails when it is not https. Behind a proxy that ends
+# TLS, a server may write its own links with http://: those stay on https.
+_linked_url() {
+    local url="$1"
+    [[ "$url" == http://* && "$(_https_host "https://${url#http://}")" == "$2" ]] && url="https://${url#http://}"
+    _https_host "$url" >/dev/null || return 1
+    printf '%s' "$url"
+}
+
+# _curl_pages <url> <filter> <API name> <die function> <auth header file> [curl args...]
+# → filtered output of every page of a curl GET, following redirects and Link
+# rel="next". The auth header is for the host of <url>: redirects are followed
+# here, not by curl, so that no other host is ever sent it. A failure goes to
+# <die function> as "<message> (HTTP nnn)"; HTTP 409 (an empty GitHub
 # repository) yields nothing.
 _curl_pages() {
-    local url="$1" filter="$2" api="$3" die_fn="$4" status
-    local body="$WORK_DIR/curl.body" headers="$WORK_DIR/curl.headers"
-    shift 4
+    local url="$1" filter="$2" api="$3" die_fn="$4" auth="$5" host result status link hops=0
+    local body="$WORK_DIR/curl.body" headers="$WORK_DIR/curl.headers" request
+    shift 5
+    host=$(_https_host "$url") || die "Invalid $api API address: $url"
     while [[ -n "$url" ]]; do
-        # -g: brackets in a URL are data, not a glob
-        if ! status=$(curl -sS -g -L -o "$body" -D "$headers" -w '%{http_code}' \
-            "$@" "$url" 2>"$WORK_DIR/api.err"); then
+        # -g: brackets in a URL are data, not a glob. --no-location: a
+        # ~/.curlrc may ask curl to follow redirects with the credentials
+        request=(-sS -g --no-location -o "$body" -D "$headers" -w '%{http_code} %{redirect_url}' "$@")
+        [[ "$(_https_host "$url")" == "$host" ]] && request+=(-H "@$auth")
+        if ! result=$(curl "${request[@]}" "$url" 2>"$WORK_DIR/api.err"); then
             "$die_fn" "$(cat "$WORK_DIR/api.err")"
         fi
+        status="${result%% *}" link=""
         case "$status" in
-            200) ;;
+            200)
+                jq -r "$filter" "$body" || die "Unexpected response from the $api API: $url"
+                link=$(sed -n 's/.*<\([^>]*\)>; *rel="next".*/\1/p' "$headers" | tr -d '\r') \
+                    || die "Could not read the page links of the $api API: $url"
+                hops=0 ;;
+            301|302|303|307|308)
+                [[ "$result" == *" "?* ]] && link="${result#* }"
+                hops=$((hops + 1))
+                [[ -n "$link" && $hops -le 10 ]] || die "Too many or invalid redirects from the $api API: $url" ;;
             409) return 0 ;;
             *) "$die_fn" "$(jq -r '.message // .error // empty | if type == "string" then . else tojson end' \
                 "$body" 2>/dev/null) (HTTP ${status})" ;;
         esac
-        jq -r "$filter" "$body" || die "Unexpected response from the $api API: $url"
-        url=$(sed -n 's/.*<\([^>]*\)>; *rel="next".*/\1/p' "$headers" | tr -d '\r')
+        url=""
+        if [[ -n "$link" ]]; then
+            url=$(_linked_url "$link" "$host") || die "The $api API points to an address that is not https: $link"
+        fi
     done
 }
 
@@ -1407,8 +1444,8 @@ _github_get_curl() {
     else
         : > "$auth"
     fi
-    _curl_pages "https://api.github.com/$1" "$2" GitHub _github_die \
-        -H "Accept: application/vnd.github+json" -H "@$auth"
+    _curl_pages "https://api.github.com/$1" "$2" GitHub _github_die "$auth" \
+        -H "Accept: application/vnd.github+json"
 }
 
 # --- GitLab (gitlab.com or a self-hosted instance, REST API v4, curl only) ---
@@ -1426,14 +1463,52 @@ _gitlab_die() {
     die "GitLab API error: ${err:-unknown error}"
 }
 
+# _gitlab_token_host → the host GITLAB_TOKEN / GL_TOKEN is for: the one named by
+# GITLAB_HOST or GL_HOST (as for glab), else the only GitLab host of the command
+# line. Nothing when there are several: a token belongs to one of them.
+_gitlab_token_host() {
+    local host="${GITLAB_HOST:-${GL_HOST:-}}" repo parsed provider found=""
+    if [[ -n "$host" ]]; then
+        host="${host#*://}"
+        _https_host "https://$host" || true
+        return 0
+    fi
+    for repo in "${ARG_REPOS[@]}"; do
+        # A local clone is read without the API
+        [[ ! -d "$repo" ]] || continue
+        parsed=$(_parse_remote_url "$repo") || continue
+        IFS=$'\t' read -r provider host _ <<< "$parsed"
+        [[ "$provider" == "gitlab" ]] || continue
+        host=$(_https_host "https://$host") || continue
+        [[ -z "$found" || "$found" == "$host" ]] || return 0
+        found="$host"
+    done
+    printf '%s' "$found"
+}
+
 # _gitlab_auth : writes the auth header file once, empty without a token (public
-# projects need none). Token: GITLAB_TOKEN, GL_TOKEN, then glab's for the host.
+# projects need none). Token: GITLAB_TOKEN or GL_TOKEN when it is for this host,
+# else the one glab stores for it.
 # Bearer, not PRIVATE-TOKEN: it also takes the OAuth tokens glab stores.
 _gitlab_auth() {
-    local auth="$WORK_DIR/gitlab.auth" token="${GITLAB_TOKEN:-${GL_TOKEN:-}}"
+    local auth="$WORK_DIR/gitlab.auth" token="${GITLAB_TOKEN:-${GL_TOKEN:-}}" token_host
     [[ -f "$auth" ]] && return 0
+    if [[ -n "$token" ]]; then
+        token_host=$(_gitlab_token_host)
+        if [[ "$token_host" != "$(_https_host "https://$REPO_HOST")" ]]; then
+            token=""
+            if [[ -n "$token_host" ]]; then
+                warn "GITLAB_TOKEN is for $token_host (GITLAB_HOST): not sent to $REPO_HOST"
+            else
+                warn "GITLAB_TOKEN not sent to $REPO_HOST: the repositories are on several GitLab hosts. Set GITLAB_HOST to the token's host"
+            fi
+        fi
+    fi
     if [[ -z "$token" ]] && command -v glab &>/dev/null; then
-        token=$(glab config get token --host "$REPO_HOST" 2>/dev/null </dev/null || true)
+        # glab answers with a token of the environment for any host: only the
+        # one it stores for this host is wanted
+        token=$(unset GITLAB_TOKEN GL_TOKEN GITLAB_ACCESS_TOKEN OAUTH_TOKEN
+            glab config get token --host "$REPO_HOST" 2>/dev/null </dev/null || true)
     fi
     # The token goes through a header file, so that it never shows in ps
     if [[ -n "$token" ]]; then
@@ -1450,7 +1525,7 @@ _gl_project() { printf 'projects/%s' "$(_urlencode "$REPO_FULL" all)"; }
 # API GET. Any failure aborts: a partial result is never returned.
 _gitlab_get() {
     _gitlab_auth
-    _curl_pages "https://${REPO_HOST}/api/v4/$1" "$2" GitLab _gitlab_die -H "@$WORK_DIR/gitlab.auth"
+    _curl_pages "https://${REPO_HOST}/api/v4/$1" "$2" GitLab _gitlab_die "$WORK_DIR/gitlab.auth"
 }
 
 # _fetch_remote <mode> <fields> : commits of the remote repo through the API of

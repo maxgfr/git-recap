@@ -1305,6 +1305,106 @@ env -u GITLAB_TOKEN -u GL_TOKEN GL_MOCK_HEADERS="$reg_dir/gl.headers" \
     PATH="$glab_bin:$gl_bin" HOME="$reg_home" "$GIT_RECAP" -p all -u "Gitlab Tester" "$gl_url" >/dev/null 2>&1
 assert_contains "GitLab reuses the glab token of the host" "$(cat "$reg_dir/gl.headers")" "Authorization: Bearer glab-token-789"
 
+# Credentials go to the host they were given for and to no other. This curl logs
+# "<host> auth|anonymous" per request. The commits of first.invalid (or
+# api.github.com) have a second page, given by LEAK_LINK, and LEAK_REDIRECT is
+# where the project itself redirects. With -L it follows a redirect as curl did
+# before 7.58: with every header. FAIL_PAGE2 is the answer of the second page.
+leak_bin="$reg_dir/leak-bin"
+mkdir -p "$leak_bin"
+for tool in bash env git jq sed cut tr awk sort uniq wc head tail cat mktemp rm basename date cp mv; do
+    ln -s "$(command -v "$tool")" "$leak_bin/$tool"
+done
+cat > "$leak_bin/curl" <<'MOCK_CURL'
+#!/usr/bin/env bash
+body=/dev/null headers=/dev/null url="" auth=anonymous format="" follow=false redirect="" status=200
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -H) [[ "$2" == @* && -s "${2#@}" ]] && auth=auth; shift 2 ;;
+        -o) body="$2"; shift 2 ;;
+        -D) headers="$2"; shift 2 ;;
+        -w) format="$2"; shift 2 ;;
+        -L) follow=true; shift ;;
+        -*) shift ;;
+        *) url="$1"; shift ;;
+    esac
+done
+request() { local host="${url#*://}"; printf '%s %s\n' "${host%%/*}" "$auth" >> "$LEAK_LOG"; }
+request
+if [[ -n "${LEAK_REDIRECT:-}" && "$url" != *redirected* && "$url" != *"/commits"* ]]; then
+    if [[ "$follow" == true ]]; then url="$LEAK_REDIRECT"; request
+    else status=302 redirect="$LEAK_REDIRECT"; fi
+fi
+: > "$headers"
+if [[ "$status" == 302 ]]; then
+    : > "$body"
+elif [[ "$url" == *"page=2"* || "$url" == *second-page* ]]; then
+    printf '%s\n' '[{"id": "2222222bbbb", "sha": "2222222bbbb", "parent_ids": ["p0"], "parents": [{}], "author_name": "A",
+        "authored_date": "2025-03-02T10:00:00Z", "message": "feat: second", "author": null,
+        "commit": {"message": "feat: second", "author": {"name": "A", "date": "2025-03-02T10:00:00Z"}}}]' > "$body"
+    case "${FAIL_PAGE2:-}" in
+        "") ;;
+        empty) : > "$body" ;;
+        blank) echo > "$body" ;;
+        truncated) printf '[{"id": "2222' > "$body" ;;
+        object) echo '{}' > "$body" ;;
+        *) status="$FAIL_PAGE2"; echo '{"message": "page failed"}' > "$body" ;;
+    esac
+elif [[ "$url" == *"/commits"* ]]; then
+    printf '%s\n' '[{"id": "1111111aaaa", "sha": "1111111aaaa", "parent_ids": ["p0"], "parents": [{}], "author_name": "A",
+        "authored_date": "2025-03-03T10:00:00Z", "message": "feat: first", "author": null,
+        "commit": {"message": "feat: first", "author": {"name": "A", "date": "2025-03-03T10:00:00Z"}}}]' > "$body"
+    printf 'link: <%s>; rel="next"\r\n' "${LEAK_LINK:-$url&page=2}" > "$headers"
+else
+    echo '{"default_branch": "main"}' > "$body"
+fi
+format="${format//'%{http_code}'/$status}"
+printf '%s' "${format//'%{redirect_url}'/$redirect}"
+MOCK_CURL
+chmod +x "$leak_bin/curl"
+_leak_run() {
+    rm -f "$reg_dir/leak.log"
+    env -u GH_TOKEN -u GITHUB_TOKEN -u GITLAB_TOKEN -u GL_TOKEN -u GITLAB_HOST -u GL_HOST PATH="$leak_bin" HOME="$reg_home" \
+        LEAK_LOG="$reg_dir/leak.log" "$@" 2>"$reg_dir/leak.err"
+}
+_leak_hosts() { sort -u "$reg_dir/leak.log" | tr '\n' ',' | sed 's/,$//'; }
+leak_repo="https://first.invalid/g/p"
+_leak_run GITLAB_TOKEN=dummy LEAK_LINK="https://second.invalid/second-page" "$GIT_RECAP" --team -p all "$leak_repo" >/dev/null
+assert_eq "GitLab: a next page on another host is not sent the token" "first.invalid auth,second.invalid anonymous" "$(_leak_hosts)"
+_leak_run GH_TOKEN=dummy LEAK_LINK="https://second.invalid/second-page" "$GIT_RECAP" --team -p all o/p >/dev/null
+assert_eq "GitHub: a next page on another host is not sent the token" "api.github.com auth,second.invalid anonymous" "$(_leak_hosts)"
+for leak_url in "https://first.invalid@second.invalid/second-page" "https://first.invalid.second.invalid/second-page" \
+    "https://first.invalid:8443/second-page" 'https://first.invalid\@second.invalid/second-page' "http://second.invalid/second-page"; do
+    _leak_run GITLAB_TOKEN=dummy LEAK_LINK="$leak_url" "$GIT_RECAP" --team -p all "$leak_repo" >/dev/null
+    assert_eq "GitLab: the token stays on its host with $leak_url" "first.invalid auth" "$(grep ' auth$' "$reg_dir/leak.log" | sort -u)"
+done
+_leak_run GITLAB_TOKEN=dummy LEAK_REDIRECT="https://second.invalid/redirected" "$GIT_RECAP" --team -p all "$leak_repo" >/dev/null
+assert_eq "GitLab: a redirect to another host is not sent the token" "first.invalid auth,second.invalid anonymous" "$(_leak_hosts)"
+out=$(_leak_run GITLAB_TOKEN=dummy LEAK_REDIRECT="https://first.invalid/redirected" "$GIT_RECAP" --team -p all "$leak_repo")
+assert_contains "GitLab: a redirect on the same host is followed" "$out" "feat: second"
+assert_eq "GitLab: a redirect on the same host keeps the token" "first.invalid auth" "$(_leak_hosts)"
+out=$(_leak_run GITLAB_TOKEN=dummy LEAK_LINK="http://First.invalid:443/second-page" "$GIT_RECAP" --team -p all "$leak_repo")
+assert_contains "GitLab: an http:// page link of the same host is read over https" "$out" "feat: second"
+_leak_run GITLAB_TOKEN=dummy LEAK_REDIRECT="https://first.invalid/project" "$GIT_RECAP" --team -p all "$leak_repo" >/dev/null
+assert_eq "GitLab: a redirect loop exits 1" "1" "$?"
+
+# One GITLAB_TOKEN is for one GitLab host: GITLAB_HOST, else the only one given
+_leak_run GITLAB_TOKEN=dummy "$GIT_RECAP" --team -p all "$leak_repo" https://gitlab.com/g/q >/dev/null
+assert_eq "GITLAB_TOKEN is sent to none of several GitLab hosts" "first.invalid anonymous,gitlab.com anonymous" "$(_leak_hosts)"
+assert_contains "GITLAB_TOKEN kept back is reported" "$(cat "$reg_dir/leak.err")" "GITLAB_TOKEN not sent to gitlab.com"
+_leak_run GITLAB_TOKEN=dummy GITLAB_HOST=https://first.invalid "$GIT_RECAP" --team -p all "$leak_repo" https://gitlab.com/g/q >/dev/null
+assert_eq "GITLAB_HOST names the host of GITLAB_TOKEN" "first.invalid auth,gitlab.com anonymous" "$(_leak_hosts)"
+_leak_run GITLAB_TOKEN=dummy "$GIT_RECAP" --team -p all "$leak_repo" https://first.invalid/g/q >/dev/null
+assert_eq "GITLAB_TOKEN is sent for every project of one host" "first.invalid auth" "$(_leak_hosts)"
+cat > "$leak_bin/glab" <<'MOCK_GLAB'
+#!/usr/bin/env bash
+echo "${GITLAB_TOKEN:-${GITLAB_ACCESS_TOKEN:-${OAUTH_TOKEN:-}}}"
+MOCK_GLAB
+chmod +x "$leak_bin/glab"
+_leak_run GITLAB_TOKEN=dummy GITLAB_ACCESS_TOKEN=dummy OAUTH_TOKEN=dummy GITLAB_HOST=gitlab.com "$GIT_RECAP" --team -p all "$leak_repo" >/dev/null
+assert_eq "glab does not hand over a token of the environment" "first.invalid anonymous" "$(_leak_hosts)"
+rm -f "$leak_bin/glab"
+
 # User: the token owner's commit email, else the global git email
 rm -f "$reg_dir/gl.log"
 err=$(GITLAB_TOKEN="gl-secret-123" GL_MOCK_LOG="$reg_dir/gl.log" PATH="$gl_bin" HOME="$reg_home" \
