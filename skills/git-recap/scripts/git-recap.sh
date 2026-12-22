@@ -67,6 +67,8 @@ SINCE=""
 UNTIL=""
 PERIOD_LABEL=""
 WORK_DIR=""      # Scratch directory, removed on exit
+FAILED_TOOL=""   # File naming the text tools that failed (see _guard_tools)
+OUTPUT_TMP=""    # Next version of the output file while it is written, removed on exit
 DETAILS_FILE=""  # JSON lines {hash, body, files?, additions?, deletions?} (json format only)
 REPO_COMMITS=""  # Commit rows of the recapped repository (set by recap_repo)
 REPO_OUTPUT=""   # Its single-repository recap, as printed (set by recap_repo)
@@ -91,8 +93,68 @@ cleanup() {
     if [[ -n "$WORK_DIR" ]]; then
         rm -rf "$WORK_DIR"
     fi
+    if [[ -n "$OUTPUT_TMP" ]]; then
+        rm -f "$OUTPUT_TMP"
+    fi
 }
 trap cleanup EXIT
+
+# --- Failures ---
+# A recap is assembled in $(...), pipelines and here-strings, where Bash drops
+# the exit code of a command: a failed "sort" would pass for "no commits". The
+# text tools therefore run through functions that record a failure, and nothing
+# is printed or written once one is recorded. A call that is allowed to fail
+# uses "command <tool>".
+
+# _guard_tools : defines those functions (for a run only, not when sourced)
+_guard_tools() {
+    awk()  { command awk "$@"  || _tool_failed awk; }
+    cat()  { command cat "$@"  || _tool_failed cat; }
+    cut()  { command cut "$@"  || _tool_failed cut; }
+    sed()  { command sed "$@"  || _tool_failed sed; }
+    sort() { command sort "$@" || _tool_failed sort; }
+    tr()   { command tr "$@"   || _tool_failed tr; }
+    uniq() { command uniq "$@" || _tool_failed uniq; }
+    wc()   { command wc "$@"   || _tool_failed wc; }
+    # jq is optional: a function would make "command -v jq" find it
+    if command -v jq &>/dev/null; then
+        jq() { command jq "$@" || _tool_failed jq; }
+    fi
+}
+
+# _tool_failed <tool> : records the failure of the command just run, and fails
+_tool_failed() {
+    printf '%s (exit %s)\n' "$1" "$?" >> "$FAILED_TOOL"
+    return 1
+}
+
+# _check_tools : dies when a text tool failed since the start
+_check_tools() {
+    [[ -s "$FAILED_TOOL" ]] || return 0
+    local tool
+    IFS= read -r tool < "$FAILED_TOOL"
+    die "$tool failed: no recap was produced"
+}
+
+# _replace_file <file> <text> : the text becomes the content of the file in one
+# step, so that a failure leaves the file as it was. A link, a device, a file of
+# someone else or one in a read-only directory is written in place.
+_replace_file() {
+    local file="$1" dir="."
+    [[ "$file" != */* ]] || dir="${file%/*}/"
+    if [[ -L "$file" || ! -w "$dir" ]] || [[ -e "$file" && ! ( -f "$file" && -O "$file" ) ]]; then
+        printf '%s\n' "$2" > "$file"
+        return
+    fi
+    [[ ! -e "$file" || -w "$file" ]] || return 1
+    OUTPUT_TMP="${dir%/}/.git-recap-$$-$RANDOM.tmp"
+    # noclobber: never through a file or a link that is already there
+    ( set -C; : > "$OUTPUT_TMP" ) || { OUTPUT_TMP=""; return 1; }
+    # Same permissions as the file it replaces
+    if [[ -e "$file" ]]; then cp -p "$file" "$OUTPUT_TMP" || return 1; fi
+    printf '%s\n' "$2" > "$OUTPUT_TMP" && mv -f "$OUTPUT_TMP" "$file" || return 1
+    OUTPUT_TMP=""
+}
 
 # --- Dates ---
 # Calendar math is done in Bash arithmetic so that it behaves the same with
@@ -397,7 +459,7 @@ _lowercase() {
     # Bash 3.2 (macOS): BSD tr folds multibyte letters
     local text out
     text=$(cat)
-    if out=$(printf '%s\n' "$text" | LC_ALL="$MATCH_LOCALE" tr '[:upper:]' '[:lower:]' 2>/dev/null); then
+    if out=$(printf '%s\n' "$text" | LC_ALL="$MATCH_LOCALE" command tr '[:upper:]' '[:lower:]' 2>/dev/null); then
         printf '%s\n' "$out"
         return 0
     fi
@@ -406,7 +468,7 @@ _lowercase() {
     # Lines are authors here: few distinct values, and no tabs in them.
     local line map="$WORK_DIR/lowercase.map"
     while IFS= read -r line; do
-        out=$(printf '%s\n' "$line" | LC_ALL="$MATCH_LOCALE" tr '[:upper:]' '[:lower:]' 2>/dev/null) \
+        out=$(printf '%s\n' "$line" | LC_ALL="$MATCH_LOCALE" command tr '[:upper:]' '[:lower:]' 2>/dev/null) \
             || out=$(printf '%s\n' "$line" | tr '[:upper:]' '[:lower:]')
         printf '%s\t%s\n' "$line" "$out"
     done <<< "$(printf '%s\n' "$text" | sort -u)" > "$map"
@@ -437,7 +499,7 @@ filter_noise() {
         done <<< "$(printf '%s' "$ARG_EXCLUDE_AUTHORS" | _lowercase)"
         if [[ ${#patterns[@]} -gt 0 ]]; then
             exclude=true
-            lowered=$(printf '%s\n' "$rows" | cut -f4 | _lowercase)
+            lowered=$(printf '%s\n' "$rows" | cut -f4 | _lowercase) || return 1
         fi
     fi
 
@@ -464,7 +526,7 @@ filter_noise() {
             done
         fi
         printf '%s\n' "$line"
-    done 3<<< "$rows" 4<<< "$lowered"
+    done 3<<< "$rows" 4<<< "$lowered" || return 1
 
     if [[ $skipped -gt 0 ]]; then
         info "Skipped $skipped bot/release/excluded commit(s) (use --all-commits to keep bots and releases)"
@@ -1060,6 +1122,15 @@ _local_ref_exists() {
     [[ "$(printf '%s\n' "$types" | sort -u)" == "commit" ]]
 }
 
+# _is_unborn <branch> : true when it is the current branch and has no commit yet,
+# false when it exists but cannot be read
+_is_unborn() {
+    local rc=0
+    [[ "$(git -C "$LOCAL_REPO_DIR" symbolic-ref -q HEAD 2>/dev/null)" == "refs/heads/$1" ]] || return 1
+    git -C "$LOCAL_REPO_DIR" show-ref --verify --quiet "refs/heads/$1" 2>/dev/null || rc=$?
+    [[ $rc -eq 1 ]]
+}
+
 # _warn_if_behind : warns when the local branch being recapped is behind its
 # upstream (as of the last fetch): commits already pushed by others, or merged
 # through pull requests, would be missing from the recap
@@ -1106,9 +1177,10 @@ detect_default_branch() {
         _warn_if_behind
     elif [[ "$REPO_PROVIDER" == "gitlab" ]]; then
         # An empty project has no default branch (and nothing to list)
-        BRANCH=$(_gitlab_get "$(_gl_project)" '.default_branch // empty') || exit 1
+        BRANCH=$(_gitlab_get "$(_gl_project)" 'if has("default_branch") then .default_branch // empty
+            else error("no default branch: its code cannot be read") end') || exit 1
     else
-        BRANCH=$(_github_get "repos/${REPO_FULL}" '.default_branch') || exit 1
+        BRANCH=$(_github_get "repos/${REPO_FULL}" '.default_branch // error("no default branch")') || exit 1
     fi
 
     info "Branch: ${BRANCH:-none (empty project)}"
@@ -1265,8 +1337,11 @@ _fetch_local() {
         # ...plus HEAD, which may be detached on a commit no branch contains
         _local_ref_exists HEAD && git_args+=(HEAD)
     else
-        # A repository without any commit has nothing to list
-        _local_ref_exists "$BRANCH" || return 0
+        if ! _local_ref_exists "$BRANCH"; then
+            # A branch without any commit has nothing to list
+            _is_unborn "$BRANCH" || die "Could not read $BRANCH in $LOCAL_REPO_DIR"
+            return 0
+        fi
         git_args+=("$BRANCH")
     fi
     local row_format='%h%x1f%s%x1f%ad%x1f%aN'
@@ -1356,6 +1431,16 @@ _github_die() {
     die "GitHub API error: ${err:-unknown error}"
 }
 
+# _is_empty_repo <url or path> : true when HTTP 409 means that the GitHub
+# repository has no commit: on its commit list, and before any page of it was
+# read. Anywhere else it is a failure like another.
+_is_empty_repo() {
+    [[ "$REPO_PROVIDER" == "github" && "$1" == */commits\?* && ! -e "$WORK_DIR/commits.read" ]]
+}
+
+# _page_read <url or path> : remembers that commits were read (see _is_empty_repo)
+_page_read() { [[ "$1" != */commits\?* ]] || : > "$WORK_DIR/commits.read"; }
+
 # _github_get <path?query> <jq filter> → filtered output of a paginated GitHub
 # API GET, through gh or, without it, curl. Any failure aborts: a partial
 # result is never returned. An empty repository (HTTP 409) yields nothing.
@@ -1365,12 +1450,16 @@ _github_get() {
         _github_get_curl "$path" "$filter"
         return
     fi
-    if ! out=$(gh api "$path" --paginate --jq "$filter" 2>"$WORK_DIR/api.err" </dev/null); then
+    # Each page starts with a \x1d line: gh takes a page without content for a
+    # success, and prints the body of an error page
+    if ! out=$(gh api "$path" --paginate --jq '"\u001d", ('"$filter"')' 2>"$WORK_DIR/api.err" </dev/null); then
         err=$(cat "$WORK_DIR/api.err")
-        [[ "$err" == *"(HTTP 409)"* ]] && return 0
+        [[ "$err" == *"(HTTP 409)"* && "$out" != $'\035'* ]] && _is_empty_repo "$path" && return 0
         _github_die "$err"
     fi
-    [[ -z "$out" ]] || printf '%s\n' "$out"
+    [[ "$out" == $'\035'* ]] || die "GitHub API error: empty answer to $path"
+    _page_read "$path"
+    printf '%s\n' "$out" | awk '$0 != "\035"'
 }
 
 # _https_host <url> → its host[:port], lowercased and without the default port;
@@ -1398,8 +1487,8 @@ _linked_url() {
 # → filtered output of every page of a curl GET, following redirects and Link
 # rel="next". The auth header is for the host of <url>: redirects are followed
 # here, not by curl, so that no other host is ever sent it. A failure goes to
-# <die function> as "<message> (HTTP nnn)"; HTTP 409 (an empty GitHub
-# repository) yields nothing.
+# <die function> as "<message> (HTTP nnn)"; an empty GitHub repository (HTTP 409)
+# yields nothing.
 _curl_pages() {
     local url="$1" filter="$2" api="$3" die_fn="$4" auth="$5" host result status link hops=0
     local body="$WORK_DIR/curl.body" headers="$WORK_DIR/curl.headers" request
@@ -1416,7 +1505,9 @@ _curl_pages() {
         status="${result%% *}" link=""
         case "$status" in
             200)
-                jq -r "$filter" "$body" || die "Unexpected response from the $api API: $url"
+                # "input" fails on a page without content
+                jq -n -r "input | ($filter)" "$body" || die "Unexpected response from the $api API: $url"
+                _page_read "$url"
                 link=$(sed -n 's/.*<\([^>]*\)>; *rel="next".*/\1/p' "$headers" | tr -d '\r') \
                     || die "Could not read the page links of the $api API: $url"
                 hops=0 ;;
@@ -1424,8 +1515,9 @@ _curl_pages() {
                 [[ "$result" == *" "?* ]] && link="${result#* }"
                 hops=$((hops + 1))
                 [[ -n "$link" && $hops -le 10 ]] || die "Too many or invalid redirects from the $api API: $url" ;;
-            409) return 0 ;;
-            *) "$die_fn" "$(jq -r '.message // .error // empty | if type == "string" then . else tojson end' \
+            *)
+                [[ "$status" == 409 ]] && _is_empty_repo "$url" && return 0
+                "$die_fn" "$(command jq -r '.message // .error // empty | if type == "string" then . else tojson end' \
                 "$body" 2>/dev/null) (HTTP ${status})" ;;
         esac
         url=""
@@ -1541,8 +1633,11 @@ _remote_ref_commits() {
     while IFS= read -r who; do
         [[ -z "$who" ]] && continue
         "$get" "${base}/commits?$(_commits_query "$ref" "$mode" "$ref_param" "$who")" "$filter" || exit 1
-    done <<< "$(_user_identities)"
+    done <<< "$(_user_identities)" || exit 1
 }
+
+# jq: the page of a list, or an error when it is anything else
+_JQ_LIST='if type == "array" then . else error("a list was expected") end'
 
 _fetch_remote() {
     local mode="$1" fields="$2" get=_github_get filter base="repos/${REPO_FULL}" ref_param=sha raw ids=""
@@ -1553,14 +1648,16 @@ _fetch_remote() {
         filter=$(_gl_commit_jq "$mode" "$ids")
     fi
 
+    filter="$_JQ_LIST | $filter"
+
     if [[ "$ARG_ALL_BRANCHES" == true ]]; then
         local branches branch
-        branches=$("$get" "${base}/branches?per_page=100" '.[].name') || exit 1
+        branches=$("$get" "${base}/branches?per_page=100" "$_JQ_LIST | .[].name") || exit 1
         raw=$(
             while IFS= read -r branch; do
                 [[ -z "$branch" ]] && continue
                 _remote_ref_commits "$get" "$base" "$branch" "$mode" "$ref_param" "$filter" || exit 1
-            done <<< "$branches"
+            done <<< "$branches" || exit 1
         ) || exit 1
         [[ -z "$ids" ]] || raw=$(printf '%s\n' "$raw" | _split_identities)
         # A commit reachable from several branches is listed once
@@ -1615,7 +1712,9 @@ fetch_commits() {
 
     # Newest day first: git and the APIs order by commit date, and the day shown
     # is the author date, which a rebase leaves behind
-    commits=$(printf '%s\n' "$commits" | sort -s -t$'\t' -k3,3r | filter_noise "$fields")
+    commits=$(printf '%s\n' "$commits" | sort -s -t$'\t' -k3,3r | filter_noise "$fields") \
+        || die "Could not sort the commits of $REPO_FULL"
+    _check_tools
 
     if [[ -z "$commits" ]]; then
         if [[ "$mode" == "team" ]]; then
@@ -2639,7 +2738,6 @@ _identity_aliases() {
 # recap_multi : recap of every <repo> argument: global stats, then one
 # section per repository. Any failing repository stops the whole run.
 recap_multi() {
-    WORK_DIR=$(mktemp -d)
     MULTI_SEEN="$WORK_DIR/seen"
     : > "$MULTI_SEEN"
 
@@ -2713,6 +2811,10 @@ main() {
     # Compute period (first: a bad period must fail before any network call)
     compute_period
 
+    WORK_DIR=$(mktemp -d)
+    FAILED_TOOL="$WORK_DIR/failed-tool"
+    _guard_tools
+
     if [[ $ARG_REPO_COUNT -gt 1 ]]; then
         recap_multi
     else
@@ -2721,10 +2823,11 @@ main() {
     fi
 }
 
-# _write_output <recap> : to -o's file, or stdout
+# _write_output <recap> : to -o's file, or stdout, once the whole recap succeeded
 _write_output() {
+    _check_tools
     if [[ -n "$ARG_OUTPUT" ]]; then
-        printf '%s\n' "$1" > "$ARG_OUTPUT"
+        _replace_file "$ARG_OUTPUT" "$1" || die "Could not write $ARG_OUTPUT"
         info "Output written to $ARG_OUTPUT"
     else
         printf '%s\n' "$1"
@@ -2821,7 +2924,7 @@ recap_repo() {
         local key
         key=$(_repo_key)
         # The key goes through the environment (awk -v would read its backslashes)
-        if KEY="$key" awk '$0 == ENVIRON["KEY"] { found = 1 } END { exit !found }' "$MULTI_SEEN"; then
+        if KEY="$key" command awk '$0 == ENVIRON["KEY"] { found = 1 } END { exit !found }' "$MULTI_SEEN"; then
             warn "Skipping $REPO_FULL: already in the recap"
             REPO_DUPLICATE=true
             return 0
@@ -2831,8 +2934,6 @@ recap_repo() {
 
     # Check deps
     check_dependencies
-
-    [[ -n "$WORK_DIR" ]] || WORK_DIR=$(mktemp -d)
 
     if [[ "$ARG_TEAM" == false && -z "$USER_NAME" ]]; then
         USER_NAME=$(detect_gitlab_user)

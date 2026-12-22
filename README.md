@@ -250,7 +250,7 @@ With the skill, the agent inserts a Summary section and rewritten bullets into t
 
 When a local branch is behind its upstream as of the last fetch, a warning on stderr says by how many commits and which revision to pass with `-b` (for example `-b origin/main`): commits merged through pull requests since the last pull would otherwise be missing.
 
-A missing repository or branch, a rate limit, an authentication problem or a failing `git log` stops git-recap with a message on stderr and exit code 1. A shallow clone, or a GitHub user that does not exist, is reported on stderr. "No commits found" (exit 0) otherwise only means that the period really has no matching commits.
+A missing repository or branch, a rate limit, an authentication problem or a failing `git log` stops git-recap with a message on stderr and exit code 1. So does a page of results that fails or comes back empty after others were read, and any text tool (`sort`, `awk`, `jq`…) that fails: a partial recap is never printed. The file given to `-o` is only replaced at the end, in one step, once the whole recap succeeded; after an error it still holds the previous report. A shallow clone, or a GitHub user that does not exist, is reported on stderr. "No commits found" (exit 0) otherwise only means that the period really has no matching commits.
 
 ## Configuration
 

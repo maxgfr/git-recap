@@ -101,6 +101,7 @@ assert_exit() {
 #   GH_MOCK_DEFAULT_BRANCH  default branch name (default: main)
 #   GH_MOCK_FAIL            HTTP status to fail api calls with (e.g. 404)
 #   GH_MOCK_FAIL_ON         only fail calls whose path contains this (default: all)
+#   GH_MOCK_FAIL_PAGE2      HTTP status of a second page of commits, after the fixture
 #   GH_MOCK_STDERR          line printed on stderr by every api call
 #   GH_MOCK_AUTH_RC         exit code of `gh auth status` (default: 0); when not 0,
 #                           api calls fail like a logged-out gh
@@ -151,7 +152,12 @@ case "$path" in
         sha=$(printf '%s\n' "$path" | sed -n 's/.*[?&]sha=\([^&]*\).*/\1/p')
         fixture="${GH_MOCK_COMMITS:-$dir/commits.json}"
         [[ -n "$sha" && -f "$dir/commits-$sha.json" ]] && fixture="$dir/commits-$sha.json"
-        jq -r "$filter" "$fixture" ;;
+        jq -r "$filter" "$fixture"
+        if [[ -n "${GH_MOCK_FAIL_PAGE2:-}" ]]; then
+            printf '{"message":"Mock failure","status":"%s"}\n' "$GH_MOCK_FAIL_PAGE2"
+            printf 'gh: Mock failure (HTTP %s)\n' "$GH_MOCK_FAIL_PAGE2" >&2
+            exit 1
+        fi ;;
     *) printf '{"default_branch":"%s"}\n' "${GH_MOCK_DEFAULT_BRANCH:-main}" | jq -r "$filter" ;;
 esac
 MOCK_GH
@@ -1012,6 +1018,17 @@ out=$(GH_MOCK_FAIL=409 GH_MOCK_FAIL_ON=commits _mock_run -p all -u recaptester m
 assert_eq "empty remote repository exits 0" "0" "$?"
 assert_contains "empty remote repository reports no commits" "$out" "No commits found"
 
+# ...but only for its first page of commits: anything else is a failure
+for page2 in 409 500; do
+    out=$(GH_MOCK_FAIL_PAGE2="$page2" _mock_run -p all -u recaptester mock/repo 2>/dev/null)
+    assert_eq "gh: a failed second page exits 1 ($page2)" "1:" "$?:$out"
+done
+: > "$mock_dir/no-content.json"
+err=$(GH_MOCK_COMMITS="$mock_dir/no-content.json" _mock_run -p all -u recaptester mock/repo 2>&1 >/dev/null)
+assert_eq "gh: a page without content exits 1" "1" "$?"
+assert_contains "gh: a page without content is reported" "$err" "GitHub API error: empty answer"
+rm -f "$mock_dir/no-content.json"
+
 # Branch and author reach the API percent-encoded ("#" would cut the query short)
 TZ=UTC GH_MOCK_LOG="$reg_dir/gh.log" _mock_run -b "feature/#123" -p 2025-03 -u "Jane Doe" mock/repo >/dev/null 2>&1
 assert_contains "branch is percent-encoded in the query" "$(cat "$reg_dir/gh.log")" "sha=feature/%23123&"
@@ -1405,6 +1422,66 @@ _leak_run GITLAB_TOKEN=dummy GITLAB_ACCESS_TOKEN=dummy OAUTH_TOKEN=dummy GITLAB_
 assert_eq "glab does not hand over a token of the environment" "first.invalid anonymous" "$(_leak_hosts)"
 rm -f "$leak_bin/glab"
 
+# A page that fails, or has no content, after a good one: an error, and the
+# report of the last run is still there
+_kept() { printf 'exit %s, %s' "$1" "$(head -1 "$2")"; }
+for leak_target in "$leak_repo" o/p; do
+    for page2 in 409 500 empty blank truncated object; do
+        echo "previous report" > "$reg_dir/report"
+        _leak_run FAIL_PAGE2="$page2" "$GIT_RECAP" --team -p all -f json -o "$reg_dir/report" "$leak_target" >/dev/null
+        assert_eq "a failed second page keeps the report ($leak_target, $page2)" "exit 1, previous report" "$(_kept $? "$reg_dir/report")"
+    done
+done
+_leak_run "$GIT_RECAP" --team -p all -m commits -o "$reg_dir/report" "$leak_repo" >/dev/null
+assert_eq "a recap that succeeds replaces the report" "0 1" "$? $(grep -c 'feat: second' "$reg_dir/report")"
+_leak_run LEAK_REDIRECT="https://second.invalid/redirected?page=2" "$GIT_RECAP" --team -p all "$leak_repo" >/dev/null
+assert_eq "GitLab: an answer that is not a project exits 1" "1" "$?"
+
+# A text tool that fails anywhere stops the run: its empty output is not a recap
+_reg_init "$reg_dir/tools-a"
+_reg_commit "$reg_dir/tools-a" 2025-01-10 "Recap Tester" "feat: one"
+_reg_init "$reg_dir/tools-b"
+_reg_commit "$reg_dir/tools-b" 2025-01-11 "Recap Tester" "feat: two"
+_failing_tool() {
+    local tool="$1"; shift
+    mkdir -p "$reg_dir/fail-$tool"
+    printf '#!/bin/sh\necho "%s: broken" >&2\nexit 2\n' "$tool" > "$reg_dir/fail-$tool/$tool"
+    chmod +x "$reg_dir/fail-$tool/$tool"
+    echo "previous report" > "$reg_dir/report"
+    HOME="$reg_home" PATH="$reg_dir/fail-$tool:$PATH" "$GIT_RECAP" -p all -o "$reg_dir/report" "$@" >/dev/null 2>"$reg_dir/tool.err"
+    _kept $? "$reg_dir/report"
+}
+for tool in sort awk cut wc tr; do
+    assert_eq "a failing $tool keeps the report" "exit 1, previous report" "$(_failing_tool "$tool" -u "Recap Tester" "$reg_dir/tools-a")"
+    assert_eq "a failing $tool keeps the report (team, several repos)" "exit 1, previous report" \
+        "$(_failing_tool "$tool" --team "$reg_dir/tools-a" "$reg_dir/tools-b")"
+done
+_failing_tool sort -u "Recap Tester" "$reg_dir/tools-a" >/dev/null
+assert_not_contains "a failing sort is not reported as no commits" "$(cat "$reg_dir/tool.err")" "No commits found"
+assert_eq "a failing jq keeps the report" "exit 1, previous report" "$(_failing_tool jq -f json -u "Recap Tester" "$reg_dir/tools-a")"
+
+# A branch whose commit is missing is an error, not a branch without commits
+_reg_init "$reg_dir/broken"
+_reg_commit "$reg_dir/broken" 2025-01-10 "Recap Tester" "feat: lost"
+rm -f "$reg_dir/broken/.git/objects/$(git -C "$reg_dir/broken" rev-parse HEAD | sed 's#^..#&/#')"
+assert_exit "a repository that cannot be read exits 1" 1 env HOME="$reg_home" "$GIT_RECAP" -p all -u "Recap Tester" "$reg_dir/broken"
+
+# -o keeps the permissions of the file, writes through a link, and leaves nothing behind
+_o_run() { HOME="$reg_home" "$GIT_RECAP" -p all -u "Recap Tester" -o "$1" "$reg_dir/tools-a" >/dev/null 2>&1; }
+mkdir -p "$reg_dir/out"
+echo old > "$reg_dir/out/target"; chmod 640 "$reg_dir/out/target"; ln -s target "$reg_dir/out/link"
+_o_run "$reg_dir/out/target"
+assert_eq "-o keeps the permissions of the file" "$reg_dir/out/target" "$(find "$reg_dir/out/target" -perm 640)"
+echo old > "$reg_dir/out/target"
+_o_run "$reg_dir/out/link"
+assert_eq "-o writes through a symbolic link" "yes 1" \
+    "$([[ -L "$reg_dir/out/link" ]] && echo yes) $(grep -c '• feat: one' "$reg_dir/out/target")"
+(umask 022; _o_run "$reg_dir/out/new")
+assert_eq "-o creates a file with the usual permissions" "$reg_dir/out/new" "$(find "$reg_dir/out/new" -perm 644)"
+assert_eq "-o leaves no temporary file" "" "$(find "$reg_dir/out" -name '.*')"
+_o_run "$reg_dir/out"
+assert_eq "-o on a directory exits 1" "1" "$?"
+
 # User: the token owner's commit email, else the global git email
 rm -f "$reg_dir/gl.log"
 err=$(GITLAB_TOKEN="gl-secret-123" GL_MOCK_LOG="$reg_dir/gl.log" PATH="$gl_bin" HOME="$reg_home" \
@@ -1425,6 +1502,8 @@ err=$(GL_MOCK_STATUS=401 _gl_run -p all -u x "$gl_url" 2>&1 >/dev/null)
 assert_eq "GitLab exits 1 on an HTTP error" "1" "$?"
 assert_contains "GitLab 401 points to GITLAB_TOKEN and glab" "$err" \
     "GitLab rejected the credentials for gitlab.example.org. Set GITLAB_TOKEN (scope read_api) or run: glab auth login --hostname gitlab.example.org"
+out=$(GL_MOCK_STATUS=409 _gl_run --team -p all "$gl_url" 2>/dev/null)
+assert_eq "GitLab 409 is an error (only GitHub answers it for an empty repository)" "1:" "$?:$out"
 err=$(GL_MOCK_STATUS=404 _gl_run --team -p all "$gl_url" 2>&1 >/dev/null)
 assert_contains "GitLab 404 reports a missing (or private) project" "$err" \
     "Project not found: a/b/c/proj on gitlab.example.org (private projects need GITLAB_TOKEN)"
