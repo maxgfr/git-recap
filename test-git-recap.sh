@@ -1057,6 +1057,19 @@ assert_contains "remote: second identity is queried" "$(cat "$reg_dir/gh.log")" 
 assert_eq "remote: a commit found under two identities is listed once" "1" "$(printf '%s\n' "$out" | jq '.commits | length')"
 assert_contains "remote: the other identities are reported" "$(cat "$reg_dir/ids.err")" "User: recaptester (+1 other identity)"
 
+cat > "$mock_dir/same-prefix.json" <<'FIXTURE'
+[
+  {"sha": "abcdef01111", "parents": [{"sha": "p0"}], "author": {"login": "recaptester"},
+   "commit": {"message": "feat: one", "author": {"name": "Recap Tester", "date": "2025-03-02T10:00:00Z"}}},
+  {"sha": "abcdef02222", "parents": [{"sha": "p0"}], "author": {"login": "recaptester"},
+   "commit": {"message": "feat: two", "author": {"name": "Recap Tester", "date": "2025-03-01T10:00:00Z"}}}
+]
+FIXTURE
+assert_eq "remote: two commits with the same short hash are both kept" "feat: one,feat: two" \
+    "$(GH_MOCK_COMMITS="$mock_dir/same-prefix.json" _mock_run -f json -p 2025-03 -u recaptester -u "Recap Tester" mock/repo 2>/dev/null \
+        | jq -r '[.commits[].message] | join(",")')"
+rm -f "$mock_dir/same-prefix.json"
+
 # gh is only called when its answer is needed
 rm -f "$reg_dir/gh.log"
 GH_MOCK_LOG="$reg_dir/gh.log" _mock_run --team -p all "$reg_repo" >/dev/null 2>&1

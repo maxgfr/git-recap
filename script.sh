@@ -1751,8 +1751,9 @@ _fetch_remote() {
         raw=$(_remote_ref_commits "$get" "$base" "$BRANCH" "$mode" "$ref_param" "$filter") || exit 1
         [[ -z "$ids" ]] || raw=$(printf '%s\n' "$raw" | _split_identities)
         if [[ "$mode" != "team" && -n "$USER_ALIASES" ]]; then
-            # Commits found under several identities are listed once
-            raw=$(printf '%s\n' "$raw" | awk -F'\t' 'NF && !seen[$1]++')
+            # Commits found under several identities are listed once (the whole
+            # row: in a large repository, two commits can share seven characters)
+            raw=$(printf '%s\n' "$raw" | awk 'NF && !seen[$0]++')
         fi
     else
         raw=""  # An empty GitLab project has no default branch
