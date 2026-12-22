@@ -2083,6 +2083,33 @@ assert_eq "multi-repo --exclude-author still applies per repo" "GitlabTester:2,J
     "$(echo "$out" | jq -r '[.contributors[] | "\(.user):\(.stats.total_commits)"] | sort | join(",")')"
 rm -f "$mock_dir/commits-people.json"
 
+# People are told apart by their email first, then by names that keep their
+# accents: "Léa" and "Lía" are two people, "Zoé" and "Zoe" one if they share an
+# email, and case, spaces and punctuation do not matter
+_person() { _reg_init "$reg_dir/p-$1"; GIT_AUTHOR_EMAIL="$3" _reg_commit "$reg_dir/p-$1" 2025-01-10 "$2" "feat: by $1"; }
+_people() {
+    local a="$1" b="$2"
+    _multi --team -f json -p all "$reg_dir/p-$a" "$reg_dir/p-$b" 2>/dev/null \
+        | jq -r '[.contributors[] | "\(.user):\(.stats.total_commits)"] | sort | join(",")'
+}
+_person lea "Léa" lea@example.invalid
+_person lia "Lía" lia@example.invalid
+assert_eq "multi-repo team keeps names that differ by their accents apart" "Léa:1,Lía:1" "$(_people lea lia)"
+_person zoe1 "Zoé Martin" zoe@example.invalid
+_person zoe2 "Zoe Martin" ZOE@example.invalid
+assert_eq "multi-repo team merges two spellings with one email" "Zoe Martin:2" "$(_people zoe1 zoe2)"
+_person jp1 "Jean-Paul Été" jp@example.invalid
+_person jp2 "jean paul Été" jp@work.invalid
+assert_eq "multi-repo team ignores case, spaces and dashes" "Jean-Paul Été:2" "$(_people jp1 jp2)"
+_person cjk1 "李雷 A" li@example.invalid
+_person cjk2 "韩梅 A" han@example.invalid
+assert_eq "multi-repo team keeps names in other scripts apart" "李雷 A:1,韩梅 A:1" "$(_people cjk1 cjk2)"
+if [[ "$has_en_utf8" == yes ]]; then
+    _person cap1 "ÉLODIE N" e@example.invalid
+    _person cap2 "Élodie N" e@work.invalid
+    assert_eq "multi-repo team folds the case of accented letters" "ÉLODIE N:2" "$(LC_ALL=en_US.UTF-8 _people cap1 cap2)"
+fi
+
 # Long repository names keep the text table aligned
 multi_long="$reg_dir/a-repository-name-longer-than-thirty-characters"
 _reg_init "$multi_long"

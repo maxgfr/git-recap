@@ -2765,19 +2765,24 @@ format_multi_json() {
 # _identity_map <team rows> → "key TAB display name" for every author key of
 # the rows. One person shows up under several keys across providers (a GitHub
 # login, a GitLab or local commit name): keys are merged (union-find) when they
-# share a commit name or an email, or when they are equal once lowercased down
-# to [a-z0-9]. A GitHub noreply email only stands for its login. A merged
-# person is named after their GitHub login if any, else their most used key.
+# share an email or a commit name, or when they are equal once lowercased and
+# without ASCII spaces and punctuation. Accents count: "Léa" is not "Lía". A
+# GitHub noreply email only stands for its login. A merged person is named
+# after their GitHub login if any, else their most used key.
 _identity_map() {
-    local dir
+    local dir ids="$WORK_DIR/identities.all"
+    for dir in "${MULTI_DIRS[@]}"; do cat "$dir/identities"; done > "$ids"
+    # Lowercased keys and names, line by line next to the identities
+    cut -f1 "$ids" | _lowercase > "$ids.keys"
+    cut -f2 "$ids" | _lowercase > "$ids.names"
     {
         printf '%s\n' "$1"
         echo "--identities--"
-        for dir in "${MULTI_DIRS[@]}"; do cat "$dir/identities"; done
-    } | awk -F'\t' -v no_author="$NO_AUTHOR" '
+        cat "$ids"
+    } | IDS="$ids" awk -F'\t' -v no_author="$NO_AUTHOR" '
         function find(x) { while (parent[x] != x) x = parent[x]; return x }
         function union(a, b) { a = find(a); b = find(b); if (a != b) parent[b] = a }
-        function norm(s) { s = tolower(s); gsub(/[^a-z0-9]/, "", s); return s }
+        function norm(s) { gsub(/[ -\/:-@\[-`{-~]/, "", s); return s }
         function link(kind, value, key) {
             if (value == "") return
             if ((kind SUBSEP value) in owner) union(owner[kind SUBSEP value], key)
@@ -2785,12 +2790,17 @@ _identity_map() {
         }
         $0 == "--identities--" { ids = 1; next }
         !ids { if ($0 != "") { count[$4]++; parent[$4] = $4 } next }
+        {
+            lower_key = lower_name = ""
+            getline lower_key < (ENVIRON["IDS"] ".keys")
+            getline lower_name < (ENVIRON["IDS"] ".names")
+        }
         !($1 in count) { next }
         {
             key = $1
             if ($4 == "1") login[key] = 1
-            if ($2 != no_author) { link("name", $2, key); link("norm", norm($2), key) }
-            if (key != no_author) link("norm", norm(key), key)
+            if ($2 != no_author) { link("name", $2, key); link("norm", norm(lower_name), key) }
+            if (key != no_author) link("norm", norm(lower_key), key)
             email = tolower($3)
             if (email ~ /@users\.noreply\.github\.com$/) {
                 sub(/@.*/, "", email); sub(/^[0-9]+\+/, "", email)

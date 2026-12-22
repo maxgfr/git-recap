@@ -140,7 +140,7 @@ git-recap -p last-month SocialGouv/egapro \
   SocialGouv/cdtn-admin SocialGouv/code-du-travail-numerique
 ```
 
-The recap starts with global stats over every repository (plus lines added and deleted when local repositories provide them) and a table with each repository's provider, commits and share. In team mode, a contributors table follows, with each author merged across repositories by name. Then each repository gets its own section, in argument order, with its bullets and commits (only its one-line stats with `-m summary`) and commit links to its own host.
+The recap starts with global stats over every repository (plus lines added and deleted when local repositories provide them) and a table with each repository's provider, commits and share. In team mode, a contributors table follows, with each author merged across repositories: by email, then by name, whatever its case, spaces and punctuation, but not its accents ("Léa" and "Lía" are two people). Then each repository gets its own section, in argument order, with its bullets and commits (only its one-line stats with `-m summary`) and commit links to its own host.
 
 Each repository is resolved and fetched on its own, with its own provider, branch and, without `-u`, its own detected user (shown in each section when they differ). `-u`, `-p`, `--since`/`--until`, `-m`, `--team`, `--all-branches`, `--exclude-author` and `--all-commits` apply to every repository. `-b` is for a single repository: with several, each one uses its default branch. A repository given twice is read once. A repository that fails (not found, authentication) stops the whole run with an error naming it: a partial recap is never printed. A repository without commits in the period keeps its row and section.
 
