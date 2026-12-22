@@ -9,7 +9,8 @@ set -uo pipefail
 # The tests build their own repositories and identities (GH_TOKEN is kept:
 # it is the CI credential for the live GitHub tests)
 unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL \
-    GIT_COMMITTER_DATE GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_GLOBAL
+    GIT_COMMITTER_DATE GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_GLOBAL \
+    GITLAB_HOST GL_HOST GIT_RECAP_USER GIT_RECAP_FORMAT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${SCRIPT_DIR}/script.sh"
@@ -44,6 +45,10 @@ assert_eq() {
         printf '    actual:   %s\n' "$actual"
     fi
 }
+
+# assert_same <desc> <output> <output> : equal and not empty (two runs that both
+# print nothing are not a match)
+assert_same() { assert_eq "$1" "${2:-(some output)}" "$3"; }
 
 assert_contains() {
     local desc="$1" haystack="$2" needle="$3"
@@ -553,7 +558,7 @@ assert_eq "team json contributors have no summary field" "false" "$(echo "$out" 
 
 out_noai=$("$GIT_RECAP" --no-ai -m all -p all -u "Recap Tester" "$noai_dir/repo" 2>/dev/null)
 out_default=$("$GIT_RECAP" -m all -p all -u "Recap Tester" "$noai_dir/repo" 2>/dev/null)
-assert_eq "--no-ai is a no-op" "$out_default" "$out_noai"
+assert_same "--no-ai is a no-op" "$out_default" "$out_noai"
 
 rm -rf "$noai_dir"
 
@@ -1717,21 +1722,29 @@ git -C "$reg_dir/detect" config --unset user.name
 assert_eq "no identity in git config: nothing is guessed" "" "$(_detect_list "$nogh_bin")"
 assert_contains "no identity in git config is reported" "$(cat "$reg_dir/detect.err")" "Could not detect GitHub user"
 
-# Multi-repo: a pull request already counted through a mirror is not counted again
+# Multi-repo: a pull request already counted through a mirror is not counted
+# again. The mirror holds it under another hash: only its link tells
 _reg_init "$reg_dir/mirror-a"
 _reg_commit "$reg_dir/mirror-a" 2025-01-10 "Recap Tester" "feat: shared work (#5)"
 _reg_commit "$reg_dir/mirror-a" 2025-01-11 "Recap Tester" "feat: only on a (#6)"
 git -C "$reg_dir/mirror-a" remote add origin https://github.com/o/p.git
 _reg_init "$reg_dir/mirror-b"
+_reg_commit "$reg_dir/mirror-b" 2025-01-09 "Recap Tester" "chore: import"
 _reg_commit "$reg_dir/mirror-b" 2025-01-10 "Recap Tester" "feat: shared work (#5)"
 _reg_commit "$reg_dir/mirror-b" 2025-01-12 "Recap Tester" "feat: no pull request"
 git -C "$reg_dir/mirror-b" remote add origin git@gitlab.example.org:g/p.git
 git -C "$reg_dir/mirror-b" remote add github https://github.com/o/p.git
 out=$(HOME="$reg_home" "$GIT_RECAP" -f json -p all -u "Recap Tester" "$reg_dir/mirror-a" "$reg_dir/mirror-b" 2>"$reg_dir/mirror.err")
-assert_eq "multi-repo: mirrored pull request counted once" "3" "$(printf '%s\n' "$out" | jq '.stats.total_commits')"
-assert_eq "multi-repo: the mirror keeps its own commits" "feat: no pull request" \
+assert_eq "multi-repo: the mirrored pull request has two hashes" "2" \
+    "$(for mirror in a b; do git -C "$reg_dir/mirror-$mirror" log --format=%H --grep='(#5)' --fixed-strings; done | sort -u | wc -l | tr -d ' ')"
+assert_eq "multi-repo: mirrored pull request counted once" "4" "$(printf '%s\n' "$out" | jq '.stats.total_commits')"
+assert_eq "multi-repo: the mirror keeps its own commits" "feat: no pull request,chore: import" \
     "$(printf '%s\n' "$out" | jq -r '.repos[1].commits | map(.message) | join(",")')"
-assert_contains "multi-repo: skipped mirror commits are reported" "$(cat "$reg_dir/mirror.err")" "Skipping 1 commit(s)"
+assert_contains "multi-repo: skipped mirror commits are reported" "$(cat "$reg_dir/mirror.err")" \
+    "Skipping 1 commit(s) of g/p whose pull request is already in the recap (a mirror)"
+git -C "$reg_dir/mirror-b" remote remove github
+assert_eq "multi-repo: without a link to the pull request, both commits count" "5" \
+    "$(HOME="$reg_home" "$GIT_RECAP" -f json -p all -u "Recap Tester" "$reg_dir/mirror-a" "$reg_dir/mirror-b" 2>/dev/null | jq '.stats.total_commits')"
 
 _reg_init "$reg_dir/norefs"
 _reg_commit "$reg_dir/norefs" 2025-01-10 "Recap Tester" "feat: plain"
@@ -1768,8 +1781,7 @@ if [[ -z "${GIT_RECAP_OFFLINE:-}" ]] && command -v curl &>/dev/null \
     assert_eq "live GitLab public project exits 0" "0" "$?"
     assert_eq "live GitLab public project lists commits" "true" "$(echo "$out" | jq '.global_stats.total_commits > 0' 2>/dev/null)"
 else
-    TOTAL=$((TOTAL + 1)); PASS=$((PASS + 1))
-    printf '  %s %s\n' "$(_green "PASS")" "live GitLab public project: gitlab.com unreachable or offline (skip)"
+    echo "  SKIP: gitlab.com unreachable or offline, skipping the live GitLab public project"
 fi
 
 # ---------- Several repositories ----------
@@ -1999,11 +2011,11 @@ assert_eq "multi-repo json globals" "2|All time|Recap Tester|3|2" \
     "$(echo "$out" | jq -r '"\(.repos_count)|\(.period)|\(.user)|\(.stats.total_commits)|\(.stats.lines_added)"')"
 for multi_i in 1 2; do
     multi_one=$(_multi_sole -f json "$reg_dir/m$multi_i" 2>/dev/null | jq -S -c .)
-    assert_eq "multi-repo json repos[$((multi_i - 1))] equals the single-repo json" "$multi_one" \
+    assert_same "multi-repo json repos[$((multi_i - 1))] equals the single-repo json" "$multi_one" \
         "$(echo "$out" | jq -S -c ".repos[$((multi_i - 1))]")"
 done
 out=$(_multi --team -f json -p all "$multi_m1" "$multi_m2" 2>/dev/null)
-assert_eq "multi-repo team json repos[1] equals the single-repo json" \
+assert_same "multi-repo team json repos[1] equals the single-repo json" \
     "$(_multi --team -f json -p all "$multi_m2" 2>/dev/null | jq -S -c .)" "$(echo "$out" | jq -S -c '.repos[1]')"
 
 # Team: the same author is merged across repos
@@ -2039,7 +2051,7 @@ out=$(GH_MOCK_LOG="$reg_dir/gh.log" _mock_run -f json -p all -u recaptester mock
 assert_eq "multi-repo duplicate is fetched once" "1" "$(grep -c '/commits' "$reg_dir/gh.log")"
 assert_eq "multi-repo duplicate is listed once" "2|mock/repo,m1" "$(echo "$out" | jq -r '"\(.repos_count)|\([.repos[].repo] | join(","))"')"
 assert_contains "multi-repo duplicate is reported" "$(cat "$reg_dir/multi.err")" "Skipping Mock/Repo: already in the recap"
-assert_eq "multi-repo of one repo twice is its single-repo recap" "$(_multi_sole -f markdown "$multi_m1" 2>/dev/null)" \
+assert_same "multi-repo of one repo twice is its single-repo recap" "$(_multi_sole -f markdown "$multi_m1" 2>/dev/null)" \
     "$(_multi_sole -f markdown "$multi_m1" "$multi_m1/." 2>/dev/null)"
 
 # Mixed providers in one run: each section links with its own commit URL
@@ -2085,7 +2097,7 @@ assert_eq "multi-repo team merges keys equal once normalised" "GitlabTester:2:Gi
     "$(echo "$out" | jq -r '.contributors[] | select(.user == "GitlabTester") | "\(.user):\(.stats.total_commits):\(.aliases | join(","))"')"
 assert_eq "multi-repo team keeps distinct people apart" "jdoe,GitlabTester,octocat|3" \
     "$(echo "$out" | jq -r '"\([.contributors[].user] | join(","))|\(.stats.contributors)"')"
-assert_eq "multi-repo team merge leaves repos[i] as the single-repo json" \
+assert_same "multi-repo team merge leaves repos[i] as the single-repo json" \
     "$(_people_run --team -f json -p all "$gl_url" 2>/dev/null | jq -S -c .)" "$(echo "$out" | jq -S -c '.repos[1]')"
 out=$(_people_run --team -p all mock/repo "$gl_url" 2>/dev/null)
 assert_contains "multi-repo team text shows the merged person once" "$out" \
@@ -2151,7 +2163,7 @@ assert_contains "multi-repo failing repo keeps the provider error" "$(cat "$reg_
 
 # -o writes the combined recap
 _multi_sole -f markdown -o "$reg_dir/multi.md" "$multi_m1" "$multi_m2" >"$reg_dir/multi.stdout" 2>/dev/null
-assert_eq "multi-repo -o writes the combined recap" "$(_multi_sole -f markdown "$multi_m1" "$multi_m2" 2>/dev/null)" "$(cat "$reg_dir/multi.md")"
+assert_same "multi-repo -o writes the combined recap" "$(_multi_sole -f markdown "$multi_m1" "$multi_m2" 2>/dev/null)" "$(cat "$reg_dir/multi.md")"
 assert_eq "multi-repo -o leaves stdout empty" "" "$(cat "$reg_dir/multi.stdout")"
 
 rm -rf "$reg_dir"
@@ -2178,150 +2190,53 @@ assert_contains "SKILL.md declares a description" "$skill_md" "description: "
 
 echo ""
 
-# ---------- Mode filtering ----------
+# ---------- Modes, formats and output file ----------
+
+# On fixtures: against a live repository, these passed as "no commits (skip)"
+# whenever the period was empty, and could then never fail
+_fixture_run() {
+    env -u GH_TOKEN -u GITHUB_TOKEN PATH="$mock_dir/bin:$PATH" HOME="$mock_dir" "$GIT_RECAP" -p 2025-03 -u recaptester "$@" mock/repo 2>/dev/null
+}
+# _sections <options...> → the headings of the recap, joined with "|"
+_sections() { _fixture_run "$@" | grep -E '^(---|===|#+) ' | tr '\n' '|' | sed 's/|$//'; }
 
 echo "$(_bold "Mode filtering")"
 
-# 19. Mode commits
-out=$("$GIT_RECAP" --no-ai -m commits -p 2025-04 -u maxgfr maxgfr/subtool 2>&1)
-if [[ "$out" == *"No commits"* ]]; then
-    assert_contains "mode commits: no summary in empty" "$out" "Recap"
-    assert_not_contains "mode commits: no Summary section" "$out" "Summary"
-else
-    assert_contains "mode commits: output has Commits" "$out" "Commits"
-    assert_not_contains "mode commits: no Summary section" "$out" "Summary"
-fi
-
-# 20. Mode bullets
-out=$("$GIT_RECAP" --no-ai -m bullets -p 2025-04 -u maxgfr maxgfr/subtool 2>&1)
-if [[ "$out" == *"No commits"* ]]; then
-    assert_contains "mode bullets: no commits in empty" "$out" "Recap"
-    assert_not_contains "mode bullets: no Commits section" "$out" "Commits"
-else
-    assert_contains "mode bullets: output has Changes" "$out" "Changes"
-    assert_not_contains "mode bullets: no Commits section" "$out" "Commits"
-fi
+assert_eq "mode commits: stats and commits only" "=== Monthly Recap - repo - March 2025 ===|--- Stats ---|--- Commits ---" "$(_sections -m commits)"
+assert_eq "mode bullets: stats and changes only" "=== Monthly Recap - repo - March 2025 ===|--- Stats ---|--- Changes ---" "$(_sections -m bullets)"
+assert_eq "mode summary: stats only" "=== Monthly Recap - repo - March 2025 ===|--- Stats ---" "$(_sections -m summary)"
+assert_eq "mode all, the default, with --no-ai: no Summary section" \
+    "=== Monthly Recap - repo - March 2025 ===|--- Stats ---|--- Changes ---|--- Commits ---" "$(_sections --no-ai)"
 
 echo ""
-
-# ---------- Format output ----------
 
 echo "$(_bold "Format output")"
 
-# 21. Markdown format
-out=$("$GIT_RECAP" --no-ai -m commits -p 2025-01 -f markdown -u maxgfr maxgfr/subtool 2>&1)
-assert_contains "markdown format: has # header" "$out" "#"
-
-# 22. Text format
-out=$("$GIT_RECAP" --no-ai -m commits -p 2025-01 -f text -u maxgfr maxgfr/subtool 2>&1)
-assert_contains "text format: has === header" "$out" "==="
-
-# 23. Markdown commit links
-if [[ "$out" != *"No commits"* ]]; then
-    md_out=$("$GIT_RECAP" --no-ai -m commits -p 2025-01 -f markdown -u maxgfr maxgfr/subtool 2>/dev/null || true)
-    if [[ "$md_out" == *"github.com"* ]]; then
-        assert_contains "markdown has commit links" "$md_out" "https://github.com/maxgfr/subtool/commit/"
-    fi
-fi
+assert_eq "markdown format: headings" "# Monthly Recap - repo - March 2025|## Stats|## Changes|## Commits" "$(_sections -f markdown)"
+out=$(_fixture_run -f markdown)
+assert_contains "markdown format: stats table" "$out" "| Total commits | 1 |"
+assert_contains "markdown format: commit links" "$out" "[aaaaaaa](https://github.com/mock/repo/commit/aaaaaaa)"
+out=$(_fixture_run)
+assert_contains "text format: total commits" "$out" "  Total commits:   1"
+assert_contains "text format: bullets" "$out" "  • feat: remote feature"
 
 echo ""
-
-# ---------- JSON format ----------
 
 echo "$(_bold "JSON format")"
 
-# 24. JSON output is valid
-if command -v jq &>/dev/null; then
-    json_out=$("$GIT_RECAP" --no-ai -f json -m commits -p 2025-01 -u maxgfr maxgfr/subtool 2>/dev/null)
-    if echo "$json_out" | jq . >/dev/null 2>&1; then
-        TOTAL=$((TOTAL + 1)); PASS=$((PASS + 1))
-        printf '  %s %s\n' "$(_green "PASS")" "-f json produces valid JSON"
-    else
-        TOTAL=$((TOTAL + 1)); FAIL=$((FAIL + 1))
-        printf '  %s %s\n' "$(_red "FAIL")" "-f json produces valid JSON"
-    fi
-
-    # 25. JSON has expected fields
-    assert_contains "json has repo field" "$json_out" '"repo"'
-    assert_contains "json has period field" "$json_out" '"period"'
-    assert_contains "json has user field" "$json_out" '"user"'
-    if [[ "$json_out" != *'"commits": []'* ]]; then
-        assert_contains "json has stats field" "$json_out" '"stats"'
-    else
-        TOTAL=$((TOTAL + 1)); PASS=$((PASS + 1))
-        printf '  %s %s\n' "$(_green "PASS")" "json stats: no commits (skip)"
-    fi
-
-    # 26. JSON empty commits
-    json_empty=$("$GIT_RECAP" --no-ai -f json -m commits -p 2020-01 -u maxgfr maxgfr/subtool 2>/dev/null)
-    if echo "$json_empty" | jq . >/dev/null 2>&1; then
-        TOTAL=$((TOTAL + 1)); PASS=$((PASS + 1))
-        printf '  %s %s\n' "$(_green "PASS")" "-f json with no commits is valid JSON"
-    else
-        TOTAL=$((TOTAL + 1)); FAIL=$((FAIL + 1))
-        printf '  %s %s\n' "$(_red "FAIL")" "-f json with no commits is valid JSON"
-    fi
-else
-    echo "  SKIP: jq not installed, skipping JSON tests"
-fi
+assert_eq "json has its fields, stats included" "mock/repo|March 2025|recaptester|1|1" \
+    "$(_fixture_run -f json -m commits | jq -r '"\(.repo)|\(.period)|\(.user)|\(.stats.total_commits)|\(.commits | length)"')"
+printf '[]\n' > "$mock_dir/none.json"
+assert_eq "json with no commits is valid" "mock/repo|0|null" \
+    "$(GH_MOCK_COMMITS="$mock_dir/none.json" _fixture_run -f json -m commits | jq -r '"\(.repo)|\(.commits | length)|\(.stats)"')"
 
 echo ""
-
-# ---------- --no-ai ----------
-
-echo "$(_bold "--no-ai flag")"
-
-# 27. --no-ai skips summary
-out=$("$GIT_RECAP" --no-ai -m all -p 2025-04 -u maxgfr -f text maxgfr/subtool 2>&1)
-if [[ "$out" != *"No commits"* ]]; then
-    assert_not_contains "--no-ai: no Summary section" "$out" "--- Summary ---"
-    assert_contains "--no-ai: Changes section present (raw bullets)" "$out" "Changes"
-else
-    TOTAL=$((TOTAL + 1)); PASS=$((PASS + 1))
-    printf '  %s %s\n' "$(_green "PASS")" "--no-ai: no commits to verify (skip)"
-fi
-
-echo ""
-
-# ---------- Stats section ----------
-
-echo "$(_bold "Stats section")"
-
-# 28. Stats in text output
-out=$("$GIT_RECAP" --no-ai -m commits -p 2025-04 -u maxgfr -f text maxgfr/subtool 2>&1)
-if [[ "$out" != *"No commits"* ]]; then
-    assert_contains "stats section in text output" "$out" "Stats"
-    assert_contains "stats has total commits" "$out" "Total commits"
-else
-    TOTAL=$((TOTAL + 1)); PASS=$((PASS + 1))
-    printf '  %s %s\n' "$(_green "PASS")" "stats: no commits to verify (skip)"
-fi
-
-# 29. Stats in markdown output
-out=$("$GIT_RECAP" --no-ai -m commits -p 2025-04 -u maxgfr -f markdown maxgfr/subtool 2>&1)
-if [[ "$out" != *"No commits"* ]]; then
-    assert_contains "stats section in markdown output" "$out" "## Stats"
-fi
-
-echo ""
-
-# ---------- Output file ----------
 
 echo "$(_bold "Output file")"
 
-# 30. --output writes file
-tmpfile=$(mktemp /tmp/git-recap-test.XXXXXX)
-"$GIT_RECAP" --no-ai -m commits -p 2025-01 -u maxgfr -o "$tmpfile" maxgfr/subtool 2>/dev/null || true
-if [[ -s "$tmpfile" ]]; then
-    TOTAL=$((TOTAL + 1))
-    PASS=$((PASS + 1))
-    printf '  %s %s\n' "$(_green "PASS")" "--output creates file with content"
-else
-    TOTAL=$((TOTAL + 1))
-    FAIL=$((FAIL + 1))
-    printf '  %s %s\n' "$(_red "FAIL")" "--output creates file with content"
-fi
-rm -f "$tmpfile"
+_fixture_run -m commits -o "$mock_dir/recap.txt" > "$mock_dir/stdout.txt"
+assert_same "--output writes the recap to the file" "$(_fixture_run -m commits)" "$(cat "$mock_dir/recap.txt")"
+assert_eq "--output leaves stdout empty" "" "$(cat "$mock_dir/stdout.txt")"
 
 rm -rf "$mock_dir" "$cli_dir"
 
@@ -2339,4 +2254,5 @@ fi
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo ""
 
-exit "$FAIL"
+# Not the count: an exit code is a byte, and 256 failures would be a success
+[[ $FAIL -eq 0 ]]
