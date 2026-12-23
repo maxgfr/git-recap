@@ -201,6 +201,8 @@ git recap maxgfr/subtool
 
 ### Text (default)
 
+The title names the kind of period: `Daily`, `Weekly`, `Monthly` or `Yearly Recap`, and plain `Recap` for any other range (several months, `all`, custom dates). `--team` recaps are titled `Team Recap`.
+
 ```
 === Monthly Recap - subtool - March 2026 ===
 

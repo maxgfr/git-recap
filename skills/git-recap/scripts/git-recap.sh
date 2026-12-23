@@ -66,6 +66,7 @@ BRANCH=""
 SINCE=""
 UNTIL=""
 PERIOD_LABEL=""
+RECAP_TITLE="Recap"  # "Monthly Recap", "Weekly Recap"... when the period is one (see compute_period)
 WORK_DIR=""      # Scratch directory, removed on exit
 FAILED_TOOL=""   # File naming the text tools that failed (see _guard_tools)
 OUTPUT_TMP=""    # Next version of the output file while it is written, removed on exit
@@ -539,7 +540,7 @@ filter_noise() {
 
 show_help() {
     cat <<'HELP'
-git-recap — Monthly commit recap generator
+git-recap — Commit recap generator
 
 Usage:
   git-recap [OPTIONS] <repo> [<repo>...]
@@ -875,6 +876,7 @@ compute_period() {
         SINCE="${ARG_SINCE:+${ARG_SINCE}T00:00:00}"
         UNTIL="${ARG_UNTIL:+${ARG_UNTIL}T23:59:59}"
         PERIOD_LABEL="${ARG_SINCE:-beginning} → ${ARG_UNTIL:-today}"
+        [[ -n "$ARG_SINCE" && "$ARG_SINCE" == "$ARG_UNTIL" ]] && RECAP_TITLE="Daily Recap"
         info "Period: $PERIOD_LABEL"
         return
     fi
@@ -894,6 +896,7 @@ compute_period() {
             SINCE="${this_month}-01T00:00:00"
             UNTIL="$(_month_shift "$this_month" 1)-01T00:00:00"
             PERIOD_LABEL=$(_month_label "$this_month")
+            RECAP_TITLE="Monthly Recap"
             ;;
         last|last-month)
             local last_month
@@ -901,12 +904,14 @@ compute_period() {
             SINCE="${last_month}-01T00:00:00"
             UNTIL="${this_month}-01T00:00:00"
             PERIOD_LABEL=$(_month_label "$last_month")
+            RECAP_TITLE="Monthly Recap"
             ;;
         current-week|last-week)
             # Weeks run Monday to Sunday
             local jdn monday
             jdn=$(_jdn "$today")
             monday=$(( jdn - jdn % 7 ))
+            RECAP_TITLE="Weekly Recap"
             PERIOD_LABEL="Current week"
             if [[ "$period" == "last-week" ]]; then
                 monday=$(( monday - 7 ))
@@ -921,6 +926,7 @@ compute_period() {
             SINCE="${year}-01-01T00:00:00"
             UNTIL="$(( year + 1 ))-01-01T00:00:00"
             PERIOD_LABEL="$year"
+            RECAP_TITLE="Yearly Recap"
             ;;
         [0-9]|[0-9][0-9])
             local first_month
@@ -935,11 +941,13 @@ compute_period() {
             SINCE="${period}-01T00:00:00"
             UNTIL="$(_month_shift "$period" 1)-01T00:00:00"
             PERIOD_LABEL=$(_month_label "$period")
+            RECAP_TITLE="Monthly Recap"
             ;;
         [0-9][0-9][0-9][0-9])
             SINCE="${period}-01-01T00:00:00"
             UNTIL="$(printf '%04d' $(( 10#$period + 1 )))-01-01T00:00:00"
             PERIOD_LABEL="$period"
+            RECAP_TITLE="Yearly Recap"
             ;;
         *)
             die "Invalid period: $period (expected: current-month, last-month, current-week, last-week, current-year, last-year, all, <N>, YYYY-MM, YYYY)"
@@ -1985,7 +1993,7 @@ _stats_markdown() {
 format_text() {
     local commits="$1" stats="$2"
 
-    echo "=== Monthly Recap - ${REPO_NAME} - ${PERIOD_LABEL} ==="
+    echo "=== ${RECAP_TITLE} - ${REPO_NAME} - ${PERIOD_LABEL} ==="
     echo ""
     echo "--- Stats ---"
     echo ""
@@ -2012,7 +2020,7 @@ format_text() {
 format_markdown() {
     local commits="$1" stats="$2"
 
-    echo "# Monthly Recap - ${REPO_NAME} - ${PERIOD_LABEL}"
+    echo "# ${RECAP_TITLE} - ${REPO_NAME} - ${PERIOD_LABEL}"
     echo ""
     echo "## Stats"
     echo ""
@@ -2358,7 +2366,7 @@ format_team_recap() {
 
 # format_empty_recap : what is printed when the period has no commits
 format_empty_recap() {
-    local title="Monthly Recap" user for_user for_user_md
+    local title="$RECAP_TITLE" user for_user for_user_md
     user=$(_shown_user)
     for_user=" for ${user}" for_user_md=" for **${user}**"
     if [[ "$ARG_TEAM" == true ]]; then
@@ -2599,7 +2607,7 @@ _multi_sections() {
 }
 
 format_multi_text() {
-    local all="$1" stats="$2" total="${2%%|*}" n="${#MULTI_DIRS[@]}" title="Monthly Recap" user change
+    local all="$1" stats="$2" total="${2%%|*}" n="${#MULTI_DIRS[@]}" title="$RECAP_TITLE" user change
     [[ "$ARG_TEAM" == true ]] && title="Team Recap"
     user=$(_multi_user)
     change=$(_multi_change)
@@ -2651,7 +2659,7 @@ format_multi_text() {
 }
 
 format_multi_markdown() {
-    local all="$1" stats="$2" total="${2%%|*}" n="${#MULTI_DIRS[@]}" title="Monthly Recap" user change
+    local all="$1" stats="$2" total="${2%%|*}" n="${#MULTI_DIRS[@]}" title="$RECAP_TITLE" user change
     [[ "$ARG_TEAM" == true ]] && title="Team Recap"
     user=$(_multi_user)
     change=$(_multi_change)

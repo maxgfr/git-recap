@@ -627,6 +627,17 @@ out=$("$GIT_RECAP" -f json -m commits --until 2025-01-10 -u "Recap Tester" "$dat
 assert_eq "--until is inclusive" "1" "$(echo "$out" | jq '.commits | length')"
 out=$("$GIT_RECAP" -f json -m commits --since 2025-02-11 -u "Recap Tester" "$data_repo" 2>/dev/null)
 assert_eq "--since alone runs until today" "feat: export csv" "$(echo "$out" | jq -r '[.commits[].message] | join("|")')"
+# _title <options...> → the title line, without the period label
+_title() { "$GIT_RECAP" -u "Recap Tester" "$@" "$data_repo" 2>/dev/null | sed -n '1s/ - .*//p'; }
+assert_eq "title of a custom range" "=== Recap" "$(_title --since 2025-01-06 --until 2025-01-17)"
+assert_eq "title of a single day" "=== Daily Recap" "$(_title --since 2025-01-10 --until 2025-01-10)"
+assert_eq "title of an open range" "# Recap" "$(_title -f markdown --since 2025-01-06)"
+assert_eq "title of all commits" "# Recap" "$(_title -f markdown -p all)"
+assert_eq "title of a week" "=== Weekly Recap|=== Weekly Recap" "$(_title -p current-week)|$(_title -p last-week)"
+assert_eq "title of a month" "=== Monthly Recap|# Monthly Recap" "$(_title -p last-month)|$(_title -f markdown -p 2025-01)"
+assert_eq "title of several months" "=== Recap" "$(_title -p 3)"
+assert_eq "title of a year" "# Yearly Recap|=== Yearly Recap" "$(_title -f markdown -p 2025)|$(_title -p last-year)"
+assert_eq "title of a team recap" "=== Team Recap" "$("$GIT_RECAP" --team -p current-week "$data_repo" 2>/dev/null | sed -n '1s/ - .*//p')"
 assert_exit "-p with --since exits 1" 1 "$GIT_RECAP" -p all --since 2025-01-01 "$data_repo"
 assert_exit "invalid --since date exits 1" 1 "$GIT_RECAP" --since 2025-13 "$data_repo"
 assert_exit "--since after --until exits 1" 1 "$GIT_RECAP" --since 2025-02-01 --until 2025-01-01 "$data_repo"
@@ -1980,7 +1991,7 @@ _multi_sole() { _multi "$@" -p all -u "Recap Tester"; }
 # Text: global stats over both, per-repo table, sections in argument order
 out=$(_multi_sole "$multi_m1" "$multi_m2" 2>"$reg_dir/multi.err")
 assert_eq "multi-repo exits 0" "0" "$?"
-assert_eq "multi-repo text title" "=== Monthly Recap - 2 repos - All time ===" "$(echo "$out" | head -1)"
+assert_eq "multi-repo text title" "=== Recap - 2 repos - All time ===" "$(echo "$out" | head -1)"
 assert_contains "multi-repo total is the sum of the repos" "$out" "  Total commits:   3"
 assert_contains "multi-repo text counts the repos" "$out" "  Repositories:    2"
 assert_contains "multi-repo text sums the line counts" "$out" "  Lines added:     +2"
@@ -1996,7 +2007,7 @@ assert_not_contains "multi-repo shows no user line when it is the same everywher
 
 # Markdown
 out=$(_multi_sole -f markdown "$multi_m1" "$multi_m2" 2>/dev/null)
-assert_eq "multi-repo markdown title" "# Monthly Recap - 2 repos - All time" "$(echo "$out" | head -1)"
+assert_eq "multi-repo markdown title" "# Recap - 2 repos - All time" "$(echo "$out" | head -1)"
 assert_contains "multi-repo markdown global stats" "$out" "| Total commits | 3 |"
 assert_contains "multi-repo markdown table" "$out" "| 2 | m2 | local | 1 | 33% |"
 assert_eq "multi-repo markdown sections in order, headings demoted" "## m1|### Changes|### Commits|## m2|### Changes|### Commits" \
