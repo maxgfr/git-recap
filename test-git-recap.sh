@@ -2187,6 +2187,9 @@ skill_md=$(cat "$SKILL_DIR/SKILL.md")
 assert_eq "SKILL.md starts with frontmatter" "---" "$(head -1 "$SKILL_DIR/SKILL.md")"
 assert_contains "SKILL.md declares its name" "$skill_md" "name: git-recap"
 assert_contains "SKILL.md declares a description" "$skill_md" "description: "
+# An agent reads the whole file on every recap: options belong in --help
+assert_eq "SKILL.md stays under 10 KB" "yes" \
+    "$([[ $(wc -c < "$SKILL_DIR/SKILL.md") -le 10240 ]] && echo yes || echo no)"
 
 echo ""
 
