@@ -1165,14 +1165,30 @@ _is_unborn() {
     [[ $rc -eq 1 ]]
 }
 
+# _branch_ref → BRANCH as git is to read it: the full name of a detected branch,
+# which a tag of the same name would hide, or what -b gave, as it is
+_branch_ref() {
+    local ref
+    if [[ -z "$ARG_BRANCH" ]]; then
+        for ref in "refs/heads/$BRANCH" "refs/remotes/$BRANCH"; do
+            if git -C "$LOCAL_REPO_DIR" show-ref --verify --quiet "$ref" 2>/dev/null; then
+                printf '%s' "$ref"
+                return 0
+            fi
+        done
+    fi
+    printf '%s' "$BRANCH"
+}
+
 # _warn_if_behind : warns when the local branch being recapped is behind its
 # upstream (as of the last fetch): commits already pushed by others, or merged
 # through pull requests, would be missing from the recap
 _warn_if_behind() {
-    local upstream behind
+    local upstream behind ref
     upstream=$(git -C "$LOCAL_REPO_DIR" rev-parse --abbrev-ref --symbolic-full-name "${BRANCH}@{upstream}" 2>/dev/null) || return 0
     [[ -n "$upstream" ]] || return 0
-    behind=$(git -C "$LOCAL_REPO_DIR" rev-list --count "${BRANCH}..${upstream}" -- 2>/dev/null) || return 0
+    ref=$(_branch_ref)
+    behind=$(git -C "$LOCAL_REPO_DIR" rev-list --count "${ref}..${upstream}" -- 2>/dev/null) || return 0
     if [[ "$behind" =~ ^[0-9]+$ && "$behind" -gt 0 ]]; then
         warn "$BRANCH is $behind commit(s) behind $upstream (as of the last fetch): pass -b $upstream to recap it"
     fi
@@ -1429,12 +1445,14 @@ _fetch_local() {
         # ...plus HEAD, which may be detached on a commit no branch contains
         _local_ref_exists HEAD && git_args+=(HEAD)
     else
-        if ! _local_ref_exists "$BRANCH"; then
+        local ref
+        ref=$(_branch_ref)
+        if ! _local_ref_exists "$ref"; then
             # A branch without any commit has nothing to list
             _is_unborn "$BRANCH" || die "Could not read $BRANCH in $LOCAL_REPO_DIR"
             return 0
         fi
-        git_args+=("$BRANCH")
+        git_args+=("$ref")
     fi
     local row_format='%h%x1f%s%x1f%ad%x1f%aN'
     if [[ "$mode" != "team" ]]; then

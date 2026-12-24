@@ -1000,6 +1000,19 @@ assert_exit "-b with a tag of a tree exits 1" 1 env HOME="$reg_home" "$GIT_RECAP
 assert_eq "--all-branches reads annotated tags" "feat: second on main,feat: tracked file" \
     "$(HOME="$reg_home" "$GIT_RECAP" --all-branches -p all --team -f json "$reg_dir/stash" 2>/dev/null | jq -r '[.contributors[].commits[].message] | sort | unique | map(select(. != "feat: detached work")) | join(",")')"
 
+# A tag with the name of the default branch does not stand in for it
+cp -R "$reg_dir/stash" "$reg_dir/same-name"
+git -C "$reg_dir/same-name" tag main main~1
+_same_name() { HOME="$reg_home" "$GIT_RECAP" -p all --team -f json "$reg_dir/same-name" 2>/dev/null | jq -r '[.contributors[].commits[].message] | sort | join(",")'; }
+assert_eq "the default branch is read, not a tag of the same name" "feat: second on main,feat: tracked file" "$(_same_name)"
+git -C "$reg_dir/same-name" remote add origin "$reg_dir/none"
+git -C "$reg_dir/same-name" update-ref refs/remotes/origin/main refs/heads/main
+git -C "$reg_dir/same-name" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+git -C "$reg_dir/same-name" checkout -q --detach refs/heads/main
+git -C "$reg_dir/same-name" branch -q -D main
+git -C "$reg_dir/same-name" tag origin/main refs/tags/main
+assert_eq "nor is the default branch of origin" "feat: second on main,feat: tracked file" "$(_same_name)"
+
 # File names with control characters, leading newlines or tabs are kept as they are
 _reg_init "$reg_dir/ctrl"
 {
