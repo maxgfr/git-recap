@@ -1089,14 +1089,18 @@ assert_contains "remote: the other identities are reported" "$(cat "$reg_dir/ids
 cat > "$mock_dir/same-prefix.json" <<'FIXTURE'
 [
   {"sha": "abcdef01111", "parents": [{"sha": "p0"}], "author": {"login": "recaptester"},
-   "commit": {"message": "feat: one", "author": {"name": "Recap Tester", "date": "2025-03-02T10:00:00Z"}}},
+   "commit": {"message": "feat: one\n\nFirst body", "author": {"name": "Recap Tester", "date": "2025-03-02T10:00:00Z"}}},
   {"sha": "abcdef02222", "parents": [{"sha": "p0"}], "author": {"login": "recaptester"},
-   "commit": {"message": "feat: two", "author": {"name": "Recap Tester", "date": "2025-03-01T10:00:00Z"}}}
+   "commit": {"message": "feat: two\n\nSecond body", "author": {"name": "Recap Tester", "date": "2025-03-01T10:00:00Z"}}}
 ]
 FIXTURE
 assert_eq "remote: two commits with the same short hash are both kept" "feat: one,feat: two" \
     "$(GH_MOCK_COMMITS="$mock_dir/same-prefix.json" _mock_run -f json -p 2025-03 -u recaptester -u "Recap Tester" mock/repo 2>/dev/null \
         | jq -r '[.commits[].message] | join(",")')"
+assert_eq "remote: they keep their own body, link and hash" \
+    "abcdef01 First body /commit/abcdef01,abcdef02 Second body /commit/abcdef02" \
+    "$(GH_MOCK_COMMITS="$mock_dir/same-prefix.json" _mock_run -f json -p 2025-03 -u recaptester mock/repo 2>/dev/null \
+        | jq -r '[.commits[] | "\(.hash) \(.body) \(.url | sub(".*(?=/commit/)"; ""))"] | join(",")')"
 rm -f "$mock_dir/same-prefix.json"
 
 # gh is only called when its answer is needed

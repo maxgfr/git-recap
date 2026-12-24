@@ -247,7 +247,7 @@ _tsv_rows() {
 }
 
 # jq program turning a GitHub API commit list into TSV rows, merges excluded.
-# Fields: hash, subject, date[, author], body (the body is JSON-encoded)
+# Fields: full hash, subject, date[, author], body (the body is JSON-encoded)
 # With "ids" (multi-repo team mode), each commit also yields an identity line:
 # \x1e author key, author name, email, 1 when the key is a GitHub login.
 # shellcheck disable=SC2016  # the $names below are jq variables
@@ -271,7 +271,7 @@ _gh_commit_jq() {
             | strflocaltime("%Y-%m-%d")) catch ($t | split("T")[0]);
         "'"$NO_SUBJECT"'" as $no_subject | "'"$NO_AUTHOR"'" as $no_author
         | .[] | select((.parents | length) < 2)
-        | ([ .sha[0:7],
+        | ([ .sha,
             (.commit.message | split("\n")[0] // "" | field($no_subject)),
             (.commit.author.date | local_day)'"$author"',
             (.commit.message | split("\n")[1:] | join("\n") | @json) ]
@@ -284,6 +284,22 @@ _gl_commit_jq() {
     printf '%s' 'map({sha: .id, parents: .parent_ids, author: {}, commit: {message: (.message // ""),
         author: {name: .author_name, email: .author_email, date: .authored_date}}}) | '
     _gh_commit_jq "${1:-}" "${2:-}"
+}
+
+# _abbreviate : stdin = rows with their full hash first → the same with seven
+# characters of it, or as many as tell apart those that share them.
+_abbreviate() {
+    awk -F'\t' '
+        NF { line[++n] = $0; if (!seen[$1]++) shared[substr($1, 1, 7)]++ }
+        END {
+            for (i = 1; i <= n; i++) {
+                full = substr(line[i], 1, index(line[i], "\t") - 1); size = 7
+                if (shared[substr(full, 1, 7)] > 1)
+                    for (other in seen)
+                        while (other != full && size < length(full) && substr(other, 1, size) == substr(full, 1, size)) size++
+                print substr(full, 1, size) substr(line[i], length(full) + 1)
+            }
+        }'
 }
 
 # _split_details <n> : stdin = TSV whose field n+1 is the JSON-encoded body.
@@ -1777,15 +1793,14 @@ _fetch_remote() {
         raw=$(_remote_ref_commits "$get" "$base" "$BRANCH" "$mode" "$ref_param" "$filter") || exit 1
         [[ -z "$ids" ]] || raw=$(printf '%s\n' "$raw" | _split_identities)
         if [[ "$mode" != "team" && -n "$USER_ALIASES" ]]; then
-            # Commits found under several identities are listed once (the whole
-            # row: in a large repository, two commits can share seven characters)
+            # Commits found under several identities are listed once
             raw=$(printf '%s\n' "$raw" | awk 'NF && !seen[$0]++')
         fi
     else
         raw=""  # An empty GitLab project has no default branch
     fi
 
-    printf '%s\n' "$raw" | _split_details "$fields"
+    printf '%s\n' "$raw" | _abbreviate | _split_details "$fields"
 }
 
 # _warn_unknown_github_users : GitHub answers an empty list, not an error, for an
